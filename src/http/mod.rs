@@ -289,8 +289,11 @@ pub trait ConnectionPool<const CHUNK_SIZE: usize = DEFAULT_CHUNK_SIZE>: Sized {
     /// Acquire next free connection, if available.
     fn acquire(&mut self) -> io::Result<Option<Connection<Self::Stream, CHUNK_SIZE>>>;
 
-    /// Release a connection back into the pool.
-    fn release(&mut self, stream: Option<Connection<Self::Stream, CHUNK_SIZE>>);
+    /// Release the active connection slot back to the pool.
+    ///
+    /// `Some` contains a connection that is safe to reuse. `None` indicates
+    /// that the active connection was discarded and must be recreated.
+    fn release(&mut self, connection: Option<Connection<Self::Stream, CHUNK_SIZE>>);
 }
 
 /// A single-connection pool over TLS, reconnecting on demand.
@@ -344,9 +347,7 @@ impl ConnectionPool for SingleTlsConnectionPool {
 
     fn release(&mut self, conn: Option<Connection<Self::Stream>>) {
         self.has_active_connection = false;
-        if let Some(conn) = conn
-            && !conn.disconnected
-        {
+        if let Some(conn) = conn {
             let _ = self.conn.insert(conn);
         }
     }
@@ -357,6 +358,7 @@ pub struct HttpRequest<C: ConnectionPool<CHUNK_SIZE>, const CHUNK_SIZE: usize = 
     conn: Option<Connection<C::Stream, CHUNK_SIZE>>,
     pool: Rc<RefCell<C>>,
     state: State,
+    connection_reusable: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -497,6 +499,7 @@ impl<C: ConnectionPool<CHUNK_SIZE>, const CHUNK_SIZE: usize> HttpRequest<C, CHUN
             conn: Some(conn),
             pool,
             state: State::ReadingHeaders,
+            connection_reusable: true,
         })
     }
 
@@ -580,6 +583,7 @@ impl<C: ConnectionPool<CHUNK_SIZE>, const CHUNK_SIZE: usize> HttpRequest<C, CHUN
                                     .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "missing status code"))?;
                                 let mut content_len = 0;
                                 let mut chunked = false;
+                                let mut connection_close = false;
                                 for header in resp.headers {
                                     if header.name.eq_ignore_ascii_case("Content-Length") {
                                         content_len = std::str::from_utf8(header.value)
@@ -596,7 +600,16 @@ impl<C: ConnectionPool<CHUNK_SIZE>, const CHUNK_SIZE: usize> HttpRequest<C, CHUN
                                             ));
                                         }
                                         chunked = true;
+                                    } else if header.name.eq_ignore_ascii_case("Connection") {
+                                        let connection = std::str::from_utf8(header.value)
+                                            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+                                        connection_close |= connection
+                                            .split(',')
+                                            .any(|token| token.trim().eq_ignore_ascii_case("close"));
                                     }
+                                }
+                                if connection_close {
+                                    self.connection_reusable = false;
                                 }
                                 self.state = if chunked {
                                     State::ReadingChunkedBody {
@@ -671,10 +684,14 @@ impl<C: ConnectionPool<CHUNK_SIZE>, const CHUNK_SIZE: usize> HttpRequest<C, CHUN
 
 impl<C: ConnectionPool<CHUNK_SIZE>, const CHUNK_SIZE: usize> Drop for HttpRequest<C, CHUNK_SIZE> {
     fn drop(&mut self) {
-        if let Some(conn) = self.conn.as_mut() {
+        let reusable = matches!(self.state, State::Done { .. })
+            && self.connection_reusable
+            && self.conn.as_ref().is_some_and(|conn| !conn.disconnected);
+        if reusable && let Some(conn) = self.conn.as_mut() {
             conn.buffer.clear();
         }
-        self.pool.borrow_mut().release(self.conn.take());
+        let connection = if reusable { self.conn.take() } else { None };
+        self.pool.borrow_mut().release(connection);
     }
 }
 
@@ -853,6 +870,45 @@ mod tests {
         }
     }
 
+    struct ObservedResponsePool {
+        stream: Option<FragmentedResponseStream>,
+        released_connection: Rc<Cell<Option<bool>>>,
+    }
+
+    impl ConnectionPool for ObservedResponsePool {
+        type Stream = FragmentedResponseStream;
+
+        fn host(&self) -> &str {
+            "localhost"
+        }
+
+        fn acquire(&mut self) -> io::Result<Option<Connection<Self::Stream>>> {
+            Ok(self.stream.take().map(Connection::new))
+        }
+
+        fn release(&mut self, connection: Option<Connection<Self::Stream>>) {
+            self.released_connection.set(Some(connection.is_some()));
+        }
+    }
+
+    fn response_connection_reusability(response: &[u8]) -> Option<bool> {
+        let released_connection = Rc::new(Cell::new(None));
+        let pool = ObservedResponsePool {
+            stream: Some(FragmentedResponseStream {
+                response: response.to_vec(),
+                offset: 0,
+            }),
+            released_connection: released_connection.clone(),
+        };
+        let mut client = HttpClient::new(pool);
+
+        let (status, _, body) = client.new_request(Method::GET, "/", None).unwrap().block().unwrap();
+
+        assert_eq!(200, status);
+        assert_eq!("ok", body);
+        released_connection.get()
+    }
+
     #[test]
     fn should_insert_headers() {
         let mut headers = Headers::default();
@@ -907,6 +963,37 @@ mod tests {
         });
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn should_not_reuse_connection_when_response_requests_close() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive, Close\r\n\r\nok";
+
+        assert_eq!(Some(false), response_connection_reusability(response));
+    }
+
+    #[test]
+    fn should_reuse_connection_without_response_close() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+
+        assert_eq!(Some(true), response_connection_reusability(response));
+    }
+
+    #[test]
+    fn should_not_reuse_connection_when_request_is_dropped_before_completion() {
+        let released_connection = Rc::new(Cell::new(None));
+        let pool = ObservedResponsePool {
+            stream: Some(FragmentedResponseStream {
+                response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+                offset: 0,
+            }),
+            released_connection: released_connection.clone(),
+        };
+        let mut client = HttpClient::new(pool);
+
+        drop(client.new_request(Method::GET, "/", None).unwrap());
+
+        assert_eq!(Some(false), released_connection.get());
     }
 
     #[test]

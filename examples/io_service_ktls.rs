@@ -101,13 +101,15 @@ impl EndpointFactory for TradeEndpointFactory {
         println!("on disconnect: reason={}", reason);
         true
     }
+
+    fn auto_disconnect_ttl(&mut self, _ctx: &mut Self::Context) -> Option<Duration> {
+        Some(Duration::from_secs(10))
+    }
 }
 
 #[cfg(feature = "ktls")]
 fn main() -> anyhow::Result<()> {
-    let mut io_service = MioSelector::new()?
-        .into_io_service()
-        .with_auto_disconnect(Duration::from_secs(10));
+    let mut io_service = MioSelector::new()?.into_io_service();
 
     io_service.register(TradeEndpointFactory::new())?;
 

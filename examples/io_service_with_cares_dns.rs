@@ -19,12 +19,15 @@ fn main() -> anyhow::Result<()> {
 
     let mut io_service = MioSelector::new()?
         .into_io_service()
-        .with_auto_disconnect(Duration::from_secs(10))
         .with_dns_resolver(CaresDnsResolver::new());
 
-    let factory_btc = TradeEndpointFactory::new("wss://stream1.binance.com:443/ws", None, "btcusdt");
-    let factory_eth = TradeEndpointFactory::new("wss://stream2.binance.com:443/ws", None, "ethusdt");
-    let factory_xrp = TradeEndpointFactory::new("wss://stream3.binance.com:443/ws", None, "xrpusdt");
+    let ttl = Duration::from_secs(10);
+    let factory_btc =
+        TradeEndpointFactory::new("wss://stream1.binance.com:443/ws", None, "btcusdt").with_auto_disconnect_ttl(ttl);
+    let factory_eth =
+        TradeEndpointFactory::new("wss://stream2.binance.com:443/ws", None, "ethusdt").with_auto_disconnect_ttl(ttl);
+    let factory_xrp =
+        TradeEndpointFactory::new("wss://stream3.binance.com:443/ws", None, "xrpusdt").with_auto_disconnect_ttl(ttl);
 
     io_service.register(factory_btc)?;
     io_service.register(factory_eth)?;

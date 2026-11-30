@@ -8,6 +8,7 @@ use boomnet::ws::{IntoWebsocket, Websocket, WebsocketFrame};
 use log::{info, warn};
 use std::io;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 pub struct TradeEndpointFactory {
     connection_info: ConnectionInfo,
@@ -16,6 +17,7 @@ pub struct TradeEndpointFactory {
     subscribe: bool,
     // Built once and shared by every connection this factory creates.
     tls: TlsConnector,
+    auto_disconnect_ttl: Option<Duration>,
 }
 
 #[allow(dead_code)]
@@ -58,6 +60,16 @@ impl TradeEndpointFactory {
             ws_endpoint,
             subscribe,
             tls: TlsConnector::new(|cfg| cfg.with_no_cert_verification()).unwrap(),
+            auto_disconnect_ttl: None,
+        }
+    }
+
+    /// Disconnect and recreate each endpoint after `ttl`.
+    #[allow(dead_code)]
+    pub fn with_auto_disconnect_ttl(self, ttl: Duration) -> TradeEndpointFactory {
+        Self {
+            auto_disconnect_ttl: Some(ttl),
+            ..self
         }
     }
 
@@ -95,5 +107,9 @@ impl EndpointFactory for TradeEndpointFactory {
     fn can_recreate(&mut self, reason: &DisconnectReason, _ctx: &mut Self::Context) -> bool {
         warn!("connection disconnected: {reason}");
         true
+    }
+
+    fn auto_disconnect_ttl(&mut self, _ctx: &mut Self::Context) -> Option<Duration> {
+        self.auto_disconnect_ttl
     }
 }

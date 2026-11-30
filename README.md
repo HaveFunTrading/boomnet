@@ -265,6 +265,33 @@ A failed or timed-out lookup does not fail `poll`. The service logs a warning, s
 endpoint creation throttle. `CaresDnsResolver` (feature `c-ares`) resolves on the polling thread without blocking. It
 asks for IPv4 addresses only and keeps the order the DNS server returned.
 
+### Automatic disconnection
+
+A factory can give each endpoint a lifetime. The service asks `auto_disconnect_ttl` once, when the endpoint is created;
+`None`, the default, disables automatic disconnection for that endpoint. When the TTL elapses, the service calls
+`auto_disconnect` with the endpoint, and the factory decides:
+
+- `AutoDisconnect::Now` disconnects with `DisconnectReason::AutoDisconnect`, then `can_recreate` decides whether to
+  reconnect on the same registration and handle.
+- `AutoDisconnect::Skip` keeps the endpoint for another TTL.
+- `AutoDisconnect::Defer(duration)` asks again after `duration`, for example while requests in flight complete.
+
+```rust
+fn auto_disconnect_ttl(&mut self, _ctx: &mut Self::Context) -> Option<Duration> {
+    Some(Duration::from_secs(10))
+}
+
+fn auto_disconnect(&mut self, endpoint: &mut Self::Endpoint, ctx: &mut Self::Context) -> AutoDisconnect {
+    match ctx.rotation_candidate(self.handle) {
+        false => AutoDisconnect::Skip,
+        true if endpoint.has_requests_in_flight() => AutoDisconnect::Defer(Duration::from_millis(100)),
+        true => AutoDisconnect::Now,
+    }
+}
+```
+
+A factory that wraps others must forward both calls.
+
 ## Features
 The framework feature set is modular, allowing for tailored functionality based on project needs.
 

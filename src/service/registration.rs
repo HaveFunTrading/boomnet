@@ -25,8 +25,10 @@ pub enum EndpointState<E, Q> {
 pub struct ActiveState<E> {
     pub token: SelectorToken,
     pub endpoint: E,
-    pub ttl: Duration,
-    pub disconnect_time_ns: u64,
+    /// TTL from the factory when the endpoint was created; `None` disables automatic disconnection.
+    pub ttl: Option<Duration>,
+    /// When the factory is next asked about automatic disconnection; `u64::MAX` means never.
+    pub auto_disconnect_time_ns: u64,
     pub pending_disconnect: Option<DisconnectReason>,
 }
 
@@ -161,8 +163,8 @@ mod tests {
         registration.state = EndpointState::Active(ActiveState {
             token,
             endpoint,
-            ttl: Duration::from_secs(1),
-            disconnect_time_ns: 1_000_000_000,
+            ttl: Some(Duration::from_secs(1)),
+            auto_disconnect_time_ns: 1_000_000_000,
             pending_disconnect: None,
         });
         token

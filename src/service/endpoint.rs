@@ -38,11 +38,36 @@ pub trait EndpointFactory: ConnectionInfoProvider {
         true
     }
 
-    /// Decide whether an endpoint whose configured TTL has expired may be disconnected.
-    /// Returning `false` extends its lifetime using the service's `auto_disconnect` configuration.
-    fn can_auto_disconnect(&mut self, _ctx: &mut Self::Context) -> bool {
-        true
+    /// Lifetime of a newly created endpoint before [`EndpointFactory::auto_disconnect`] is consulted.
+    ///
+    /// The service asks once, right after [`EndpointFactory::create_endpoint`] returns the
+    /// endpoint. `None`, the default, disables automatic disconnection for that endpoint. A factory
+    /// that wraps others must forward this call.
+    fn auto_disconnect_ttl(&mut self, _ctx: &mut Self::Context) -> Option<Duration> {
+        None
     }
+
+    /// Decide what to do with an endpoint whose TTL, or an earlier [`AutoDisconnect::Defer`],
+    /// has elapsed. The endpoint is passed so the decision can depend on its state, for example
+    /// on requests still in flight.
+    ///
+    /// [`AutoDisconnect::Now`], the default, disconnects with
+    /// [`DisconnectReason::AutoDisconnect`] and then consults
+    /// [`EndpointFactory::can_recreate`]. A factory that wraps others must forward this call.
+    fn auto_disconnect(&mut self, _endpoint: &mut Self::Endpoint, _ctx: &mut Self::Context) -> AutoDisconnect {
+        AutoDisconnect::Now
+    }
+}
+
+/// Decision returned by [`EndpointFactory::auto_disconnect`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoDisconnect {
+    /// Disconnect the endpoint now.
+    Now,
+    /// Keep the endpoint for another TTL, counted from now.
+    Skip,
+    /// Ask again after this duration, counted from now.
+    Defer(Duration),
 }
 
 /// Disconnect reason passed into `can_recreate()` service call.

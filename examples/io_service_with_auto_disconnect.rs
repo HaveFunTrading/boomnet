@@ -12,12 +12,17 @@ fn main() -> anyhow::Result<()> {
 
     let mut io_service = MioSelector::new()?
         .into_io_service()
-        .with_auto_disconnect(Duration::from_secs(10))
         .with_dns_resolver(AsyncDnsResolver::new()?);
 
-    let factory_btc_0 = TradeEndpointFactory::new("wss://stream1.binance.com:443/ws", None, "btcusdt");
-    let factory_btc_1 = TradeEndpointFactory::new("wss://stream1.binance.com:443/ws", None, "btcusdt");
-    let factory_btc_2 = TradeEndpointFactory::new("wss://stream1.binance.com:443/ws", None, "btcusdt");
+    // Each factory gives its endpoints a TTL; when it elapses the default `auto_disconnect`
+    // disconnects and the service recreates the endpoint.
+    let ttl = Duration::from_secs(10);
+    let factory_btc_0 =
+        TradeEndpointFactory::new("wss://stream1.binance.com:443/ws", None, "btcusdt").with_auto_disconnect_ttl(ttl);
+    let factory_btc_1 =
+        TradeEndpointFactory::new("wss://stream1.binance.com:443/ws", None, "btcusdt").with_auto_disconnect_ttl(ttl);
+    let factory_btc_2 =
+        TradeEndpointFactory::new("wss://stream1.binance.com:443/ws", None, "btcusdt").with_auto_disconnect_ttl(ttl);
 
     io_service.register(factory_btc_0)?;
     io_service.register(factory_btc_1)?;

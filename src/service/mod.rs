@@ -10,7 +10,7 @@ use log::warn;
 use smallvec::SmallVec;
 
 use crate::service::dns::{BlockingDnsResolver, DnsQuery, DnsResolver, MAX_ADDRS_PER_QUERY};
-use crate::service::endpoint::{DisconnectReason, EndpointFactory};
+use crate::service::endpoint::{AutoDisconnect, DisconnectReason, EndpointFactory};
 use crate::service::error::IOServiceOperation;
 use crate::service::registration::{ActiveState, EndpointState, Registration, Registrations};
 use crate::service::select::Selector;
@@ -40,7 +40,9 @@ pub struct IOService<S: Selector, F, TS, D: DnsResolver> {
     pending: VecDeque<Handle>,
     registrations: Registrations<S::Target, F, D::Query>,
     next_endpoint_create_time_ns: u64,
-    auto_disconnect: Option<Box<dyn Fn() -> Duration>>,
+    /// Earliest `auto_disconnect_time_ns` of any active endpoint, possibly stale after a
+    /// disconnect; `u64::MAX` when no endpoint has a TTL.
+    next_auto_disconnect_ns: u64,
     time_source: TS,
     dns_resolver: D,
     dns_query_timeout_ns: Option<u64>,
@@ -98,7 +100,7 @@ impl<'a, E> ActiveEndpoint<'a, E> {
                 pending_disconnect: self.pending_disconnect,
             }),
             Err(source) => {
-                *self.pending_disconnect = Some(DisconnectReason::IO(copy_io_error(&source)));
+                *self.pending_disconnect = Some(DisconnectReason::IO(source));
                 None
             }
         }
@@ -141,18 +143,11 @@ where
             Ok(item) => Some(item),
             Err(source) => {
                 if self.pending_disconnect.is_none() {
-                    *self.pending_disconnect = Some(DisconnectReason::IO(copy_io_error(&source)));
+                    *self.pending_disconnect = Some(DisconnectReason::IO(source));
                 }
                 None
             }
         }
-    }
-}
-
-fn copy_io_error(source: &io::Error) -> io::Error {
-    match source.raw_os_error() {
-        Some(code) => io::Error::from_raw_os_error(code),
-        None => io::Error::new(source.kind(), source.to_string()),
     }
 }
 
@@ -242,26 +237,10 @@ impl<S: Selector, F, TS, D: DnsResolver> IOService<S, F, TS, D> {
             pending: VecDeque::new(),
             registrations: Registrations::default(),
             next_endpoint_create_time_ns: 0,
-            auto_disconnect: None,
+            next_auto_disconnect_ns: u64::MAX,
             time_source,
             dns_resolver,
             dns_query_timeout_ns: None,
-        }
-    }
-
-    /// Specify TTL for each created endpoint.
-    pub fn with_auto_disconnect(self, auto_disconnect: Duration) -> IOService<S, F, TS, D> {
-        self.with_auto_disconnect_supplier(move || auto_disconnect)
-    }
-
-    /// Specify a TTL supplier for each created endpoint.
-    pub fn with_auto_disconnect_supplier<A>(self, f: A) -> IOService<S, F, TS, D>
-    where
-        A: Fn() -> Duration + 'static,
-    {
-        Self {
-            auto_disconnect: Some(Box::new(f)),
-            ..self
         }
     }
 
@@ -280,7 +259,7 @@ impl<S: Selector, F, TS, D: DnsResolver> IOService<S, F, TS, D> {
         IOService {
             time_source,
             pending: Default::default(),
-            auto_disconnect: self.auto_disconnect,
+            next_auto_disconnect_ns: u64::MAX,
             registrations: self.registrations.reset_with_query(),
             next_endpoint_create_time_ns: self.next_endpoint_create_time_ns,
             selector: self.selector,
@@ -294,7 +273,7 @@ impl<S: Selector, F, TS, D: DnsResolver> IOService<S, F, TS, D> {
         IOService {
             time_source: self.time_source,
             pending: Default::default(),
-            auto_disconnect: self.auto_disconnect,
+            next_auto_disconnect_ns: u64::MAX,
             registrations: self.registrations.reset_with_query(),
             next_endpoint_create_time_ns: self.next_endpoint_create_time_ns,
             selector: self.selector,
@@ -428,7 +407,7 @@ impl<S: Selector, F, TS, D: DnsResolver> IOService<S, F, TS, D> {
     where
         F: ConnectionInfoProvider,
         TS: TimeSource,
-        A: FnOnce(&mut F, &[SocketAddr]) -> io::Result<Option<S::Target>>,
+        A: FnOnce(&mut F, &[SocketAddr]) -> io::Result<Option<(S::Target, Option<Duration>)>>,
     {
         let now = self.time_source.current_time_nanos();
         if now <= self.next_endpoint_create_time_ns {
@@ -468,22 +447,21 @@ impl<S: Selector, F, TS, D: DnsResolver> IOService<S, F, TS, D> {
             match create_endpoint(&mut registration.factory, &addrs)
                 .map_err(|source| IOServiceError::io(Some(handle), IOServiceOperation::CreateEndpoint, source))?
             {
-                Some(mut endpoint) => {
+                Some((mut endpoint, ttl)) => {
                     let token = registration
                         .next_token()
                         .map_err(|source| IOServiceError::io(Some(handle), IOServiceOperation::Register, source))?;
                     self.selector
                         .register(token, &mut endpoint)
                         .map_err(|source| IOServiceError::io(Some(handle), IOServiceOperation::Register, source))?;
-                    let ttl_ns = self
-                        .auto_disconnect
-                        .as_ref()
-                        .map_or(u64::MAX, |supplier| supplier().as_nanos() as u64);
+                    let auto_disconnect_time_ns = ttl
+                        .map_or(u64::MAX, |ttl| self.time_source.current_time_nanos().saturating_add(duration_ns(ttl)));
+                    self.next_auto_disconnect_ns = self.next_auto_disconnect_ns.min(auto_disconnect_time_ns);
                     registration.state = EndpointState::Active(ActiveState {
                         token,
                         endpoint,
-                        ttl: Duration::from_nanos(ttl_ns),
-                        disconnect_time_ns: self.time_source.current_time_nanos().saturating_add(ttl_ns),
+                        ttl,
+                        auto_disconnect_time_ns,
                         pending_disconnect: None,
                     });
                     self.pending.pop_front();
@@ -505,56 +483,93 @@ impl<S: Selector, F, TS, D: DnsResolver> IOService<S, F, TS, D> {
     }
 
     #[inline]
-    fn pending_disconnect(&self) -> Option<(Handle, DisconnectReason)> {
+    fn pending_disconnect(&self) -> Option<Handle> {
         self.registrations.values().find_map(|registration| {
-            let reason = registration.active()?.pending_disconnect.as_ref()?;
-            let reason = match reason {
-                DisconnectReason::AutoDisconnect(ttl) => DisconnectReason::AutoDisconnect(*ttl),
-                DisconnectReason::IO(error) => DisconnectReason::IO(copy_io_error(error)),
-            };
-            Some((registration.handle, reason))
+            registration.active()?.pending_disconnect.as_ref()?;
+            Some(registration.handle)
         })
     }
 
+    /// Return an active endpoint whose automatic disconnection time has passed. Reads the clock
+    /// only while some endpoint has a TTL.
     #[inline]
-    fn expired_endpoint(&self) -> Option<(Handle, Duration)>
+    fn expired_endpoint(&mut self) -> Option<(Handle, u64)>
     where
         TS: TimeSource,
     {
-        self.auto_disconnect.as_ref()?;
+        if self.next_auto_disconnect_ns == u64::MAX {
+            return None;
+        }
         let now = self.time_source.current_time_nanos();
-        self.registrations.values().find_map(|registration| {
+        if now <= self.next_auto_disconnect_ns {
+            return None;
+        }
+        let expired = self.registrations.values().find_map(|registration| {
             let active = registration.active()?;
-            (now > active.disconnect_time_ns).then_some((registration.handle, active.ttl))
-        })
+            (active.pending_disconnect.is_none() && now > active.auto_disconnect_time_ns).then_some(registration.handle)
+        });
+        match expired {
+            Some(handle) => Some((handle, now)),
+            None => {
+                // The earliest time belonged to an endpoint that has since disconnected.
+                self.refresh_next_auto_disconnect();
+                None
+            }
+        }
     }
 
-    fn defer_auto_disconnect(&mut self, handle: Handle) -> Result<(), IOServiceError> {
-        let Some(extension) = self
-            .auto_disconnect
-            .as_ref()
-            .map(|supplier| supplier().as_nanos() as u64)
-        else {
-            return Ok(());
-        };
-        let active = self
+    #[cold]
+    fn refresh_next_auto_disconnect(&mut self) {
+        self.next_auto_disconnect_ns = self
             .registrations
-            .get_mut(handle)
-            .and_then(Registration::active_mut)
-            .ok_or(IOServiceError::InvalidState {
+            .values()
+            .filter_map(Registration::active)
+            .filter(|active| active.pending_disconnect.is_none())
+            .map(|active| active.auto_disconnect_time_ns)
+            .min()
+            .unwrap_or(u64::MAX);
+    }
+
+    /// Ask the factory about an endpoint whose automatic disconnection time has passed. Returns
+    /// whether the endpoint now has a pending disconnect.
+    #[cold]
+    fn check_auto_disconnect(&mut self, handle: Handle, now: u64, ctx: &mut F::Context) -> Result<bool, IOServiceError>
+    where
+        F: EndpointFactory<Endpoint = S::Target>,
+    {
+        let registration = self.registrations.get_mut(handle).ok_or(IOServiceError::InvalidState {
+            handle: Some(handle),
+            message: "expired endpoint is not registered",
+        })?;
+        let EndpointState::Active(active) = &mut registration.state else {
+            return Err(IOServiceError::InvalidState {
                 handle: Some(handle),
                 message: "expired endpoint is not active",
-            })?;
-        active.disconnect_time_ns = active.disconnect_time_ns.saturating_add(extension);
-        Ok(())
+            });
+        };
+        let disconnect = match registration.factory.auto_disconnect(&mut active.endpoint, ctx) {
+            AutoDisconnect::Now => {
+                let ttl = active.ttl.unwrap_or_default();
+                active.pending_disconnect = Some(DisconnectReason::AutoDisconnect(ttl));
+                true
+            }
+            AutoDisconnect::Skip => {
+                active.auto_disconnect_time_ns =
+                    active.ttl.map_or(u64::MAX, |ttl| now.saturating_add(duration_ns(ttl)));
+                false
+            }
+            AutoDisconnect::Defer(delay) => {
+                active.auto_disconnect_time_ns = now.saturating_add(duration_ns(delay));
+                false
+            }
+        };
+        self.refresh_next_auto_disconnect();
+        Ok(disconnect)
     }
 
-    fn disconnect_active<A>(
-        &mut self,
-        handle: Handle,
-        reason: DisconnectReason,
-        can_recreate: A,
-    ) -> Result<LifecycleEvent, IOServiceError>
+    /// Disconnect an endpoint with a pending disconnect reason. The reason stays stored until the
+    /// endpoint is unregistered, so a failure on the way leaves it available for a retry.
+    fn disconnect_pending<A>(&mut self, handle: Handle, can_recreate: A) -> Result<LifecycleEvent, IOServiceError>
     where
         F: ConnectionInfoProvider,
         TS: TimeSource,
@@ -564,7 +579,18 @@ impl<S: Selector, F, TS, D: DnsResolver> IOService<S, F, TS, D> {
             handle: Some(handle),
             message: "disconnected registration is missing",
         })?;
-        let recreate = can_recreate(&mut registration.factory, &reason);
+        // Borrow the state field directly so the factory can be borrowed mutably alongside it.
+        let reason = match &registration.state {
+            EndpointState::Active(active) => active.pending_disconnect.as_ref(),
+            EndpointState::Pending { .. } => None,
+        };
+        let Some(reason) = reason else {
+            return Err(IOServiceError::InvalidState {
+                handle: Some(handle),
+                message: "disconnected endpoint has no pending disconnect",
+            });
+        };
+        let recreate = can_recreate(&mut registration.factory, reason);
         // Prepare the next state before unregistering, so a resolver failure leaves the current
         // endpoint tracked and its disconnect reason available for a retry.
         let pending = if recreate {
@@ -582,6 +608,10 @@ impl<S: Selector, F, TS, D: DnsResolver> IOService<S, F, TS, D> {
         self.selector
             .unregister(active.token, &mut active.endpoint)
             .map_err(|source| IOServiceError::io(Some(handle), IOServiceOperation::Unregister, source))?;
+        let reason = active.pending_disconnect.take().ok_or(IOServiceError::InvalidState {
+            handle: Some(handle),
+            message: "disconnected endpoint has no pending disconnect",
+        })?;
         if let Some(pending) = pending {
             registration.state = pending;
             self.pending.push_back(handle);
@@ -591,6 +621,10 @@ impl<S: Selector, F, TS, D: DnsResolver> IOService<S, F, TS, D> {
             Err(IOServiceError::EndpointNotRecreatable { handle, reason })
         }
     }
+}
+
+fn duration_ns(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 impl<S, F, TS, D> IOService<S, F, TS, D>
@@ -608,31 +642,25 @@ where
     /// The returned iterator borrows the service, but does not borrow `ctx`, allowing application
     /// logic to use its context while processing active endpoints.
     pub fn poll(&mut self, ctx: &mut F::Context) -> Result<IOServiceEvents<'_, F, D>, IOServiceError> {
-        let lifecycle = if let Some((handle, reason)) = self.pending_disconnect() {
-            Some(self.disconnect_active(handle, reason, |factory, reason| factory.can_recreate(reason, ctx))?)
-        } else if let Some((handle, ttl)) = self.expired_endpoint() {
-            if self
-                .registrations
-                .get_mut(handle)
-                .ok_or(IOServiceError::InvalidState {
-                    handle: Some(handle),
-                    message: "expired endpoint is not registered",
-                })?
-                .factory
-                .can_auto_disconnect(ctx)
-            {
-                let reason = DisconnectReason::AutoDisconnect(ttl);
-                Some(self.disconnect_active(handle, reason, |factory, reason| factory.can_recreate(reason, ctx))?)
+        let lifecycle = if let Some(handle) = self.pending_disconnect() {
+            Some(self.disconnect_pending(handle, |factory, reason| factory.can_recreate(reason, ctx))?)
+        } else if let Some((handle, now)) = self.expired_endpoint() {
+            if self.check_auto_disconnect(handle, now, ctx)? {
+                Some(self.disconnect_pending(handle, |factory, reason| factory.can_recreate(reason, ctx))?)
             } else {
-                self.defer_auto_disconnect(handle)?;
                 None
             }
         } else if self.pending.is_empty() {
             None
         } else {
-            self.check_pending_factories(|factory, addrs| match factory.select_address(addrs, ctx) {
-                Some(addr) => factory.create_endpoint(addr, ctx),
-                None => Ok(None),
+            self.check_pending_factories(|factory, addrs| {
+                let Some(addr) = factory.select_address(addrs, ctx) else {
+                    return Ok(None);
+                };
+                let Some(endpoint) = factory.create_endpoint(addr, ctx)? else {
+                    return Ok(None);
+                };
+                Ok(Some((endpoint, factory.auto_disconnect_ttl(ctx))))
             })?
             .map(|handle| LifecycleEvent::Connected { handle })
         };
@@ -843,14 +871,30 @@ mod tests {
         assert!(matches!(events.as_slice(), [IOServiceEvent::Connected { .. }]));
     }
 
-    #[derive(Default)]
     struct LifecycleContext {
         created: usize,
+        ttl: Option<Duration>,
+        decision: AutoDisconnect,
         auto_disconnect_checks: usize,
+        checked_endpoint: Option<u32>,
         reconnect_checks: usize,
-        allow_auto_disconnect: bool,
         allow_reconnect: bool,
         processed: usize,
+    }
+
+    impl Default for LifecycleContext {
+        fn default() -> Self {
+            Self {
+                created: 0,
+                ttl: Some(Duration::from_secs(2)),
+                decision: AutoDisconnect::Skip,
+                auto_disconnect_checks: 0,
+                checked_endpoint: None,
+                reconnect_checks: 0,
+                allow_reconnect: true,
+                processed: 0,
+            }
+        }
     }
 
     struct ContextEndpointFactory(TestEndpointFactory);
@@ -870,9 +914,14 @@ mod tests {
             self.0.create_endpoint(addr, &mut ())
         }
 
-        fn can_auto_disconnect(&mut self, ctx: &mut Self::Context) -> bool {
+        fn auto_disconnect_ttl(&mut self, ctx: &mut Self::Context) -> Option<Duration> {
+            ctx.ttl
+        }
+
+        fn auto_disconnect(&mut self, endpoint: &mut Self::Endpoint, ctx: &mut Self::Context) -> AutoDisconnect {
             ctx.auto_disconnect_checks += 1;
-            ctx.allow_auto_disconnect
+            ctx.checked_endpoint = Some(endpoint.id);
+            ctx.decision
         }
 
         fn can_recreate(&mut self, _reason: &DisconnectReason, ctx: &mut Self::Context) -> bool {
@@ -884,25 +933,22 @@ mod tests {
     #[test]
     fn context_controls_lifecycle_and_remains_available_while_processing_events() {
         let now = Rc::new(Cell::new(1));
-        let mut service = IOService::new(TestSelector::default(), ManualTime(now.clone()), FixedDns)
-            .with_auto_disconnect(Duration::from_secs(2));
+        let mut service = IOService::new(TestSelector::default(), ManualTime(now.clone()), FixedDns);
         let handle = service
             .register(ContextEndpointFactory(TestEndpointFactory::new(7)))
             .unwrap();
-        let mut ctx = LifecycleContext {
-            allow_reconnect: true,
-            ..LifecycleContext::default()
-        };
+        let mut ctx = LifecycleContext::default();
         assert!(matches!(
             service.poll(&mut ctx).unwrap().next(),
             Some(IOServiceEvent::Connected { handle: h }) if h == handle
         ));
         assert_eq!(ctx.created, 1);
 
-        // Context can defer an expired endpoint's automatic disconnection.
+        // Context can keep an expired endpoint for another TTL.
         now.set(2_000_000_002);
         let events: IOServiceEvents<'_, ContextEndpointFactory, FixedDns> = service.poll(&mut ctx).unwrap();
         assert_eq!(ctx.auto_disconnect_checks, 1);
+        assert_eq!(ctx.checked_endpoint, Some(7));
         for event in events {
             let IOServiceEvent::Active(active) = event else {
                 panic!("expected deferred endpoint to remain active");
@@ -930,14 +976,19 @@ mod tests {
         );
         assert_eq!(ctx.processed, 2);
 
-        ctx.allow_auto_disconnect = true;
+        // Skip counts another TTL from the check.
         now.set(4_000_000_002);
+        assert_eq!(service.poll(&mut ctx).unwrap().count(), 1);
+        assert_eq!(ctx.auto_disconnect_checks, 1);
+
+        ctx.decision = AutoDisconnect::Now;
+        now.set(4_000_000_003);
         assert!(matches!(
             service.poll(&mut ctx).unwrap().next(),
             Some(IOServiceEvent::Disconnected {
                 handle: h,
-                reason: DisconnectReason::AutoDisconnect(_),
-            }) if h == handle
+                reason: DisconnectReason::AutoDisconnect(ttl),
+            }) if h == handle && ttl == Duration::from_secs(2)
         ));
         assert_eq!(ctx.auto_disconnect_checks, 2);
         assert_eq!(ctx.reconnect_checks, 1);
@@ -962,6 +1013,128 @@ mod tests {
             }) if h == handle
         ));
         assert_eq!(ctx.reconnect_checks, 2);
+    }
+
+    fn context_service(now: &Rc<Cell<u64>>) -> IOService<TestSelector, ContextEndpointFactory, ManualTime, FixedDns> {
+        IOService::new(TestSelector::default(), ManualTime(now.clone()), FixedDns)
+    }
+
+    #[test]
+    fn defer_asks_again_after_the_delay() {
+        let now = Rc::new(Cell::new(1));
+        let mut service = context_service(&now);
+        let handle = service
+            .register(ContextEndpointFactory(TestEndpointFactory::new(1)))
+            .unwrap();
+        let mut ctx = LifecycleContext {
+            decision: AutoDisconnect::Defer(Duration::from_millis(100)),
+            ..LifecycleContext::default()
+        };
+        service.poll(&mut ctx).unwrap().for_each(drop);
+
+        now.set(2_000_000_002);
+        assert_eq!(service.poll(&mut ctx).unwrap().count(), 1);
+        assert_eq!(ctx.auto_disconnect_checks, 1);
+        now.set(2_050_000_002);
+        assert_eq!(service.poll(&mut ctx).unwrap().count(), 1);
+        assert_eq!(ctx.auto_disconnect_checks, 1);
+
+        ctx.decision = AutoDisconnect::Now;
+        now.set(2_100_000_003);
+        assert!(matches!(
+            service.poll(&mut ctx).unwrap().next(),
+            Some(IOServiceEvent::Disconnected { handle: h, reason: DisconnectReason::AutoDisconnect(_) }) if h == handle
+        ));
+        assert_eq!(ctx.auto_disconnect_checks, 2);
+    }
+
+    #[test]
+    fn endpoint_without_ttl_is_never_checked() {
+        let now = Rc::new(Cell::new(1));
+        let mut service = context_service(&now);
+        service
+            .register(ContextEndpointFactory(TestEndpointFactory::new(1)))
+            .unwrap();
+        let mut ctx = LifecycleContext {
+            ttl: None,
+            decision: AutoDisconnect::Now,
+            ..LifecycleContext::default()
+        };
+        service.poll(&mut ctx).unwrap().for_each(drop);
+        assert_eq!(service.next_auto_disconnect_ns, u64::MAX);
+        now.set(u64::MAX - 1);
+        assert_eq!(service.poll(&mut ctx).unwrap().count(), 1);
+        assert_eq!(ctx.auto_disconnect_checks, 0);
+    }
+
+    #[test]
+    fn earliest_expiry_is_refreshed_after_its_endpoint_disconnects() {
+        let now = Rc::new(Cell::new(1));
+        let mut service = context_service(&now);
+        let first = service
+            .register(ContextEndpointFactory(TestEndpointFactory::new(1)))
+            .unwrap();
+        let mut ctx = LifecycleContext::default();
+        service.poll(&mut ctx).unwrap().for_each(drop);
+        now.set(1_000_000_002);
+        ctx.ttl = Some(Duration::from_secs(5));
+        service
+            .register(ContextEndpointFactory(TestEndpointFactory::new(2)))
+            .unwrap();
+        service.poll(&mut ctx).unwrap().for_each(drop);
+        assert_eq!(service.next_auto_disconnect_ns, 2_000_000_001);
+
+        // The first endpoint fails before its TTL elapses and is not recreated.
+        ctx.allow_reconnect = false;
+        for event in service.poll(&mut ctx).unwrap() {
+            if let IOServiceEvent::Active(active) = event
+                && active.handle() == first
+            {
+                assert!(active.try_with::<()>(|_| Err(io::Error::other("failed"))).is_none());
+            }
+        }
+        assert!(matches!(service.poll(&mut ctx), Err(IOServiceError::EndpointNotRecreatable { .. })));
+
+        now.set(2_000_000_002);
+        assert_eq!(service.poll(&mut ctx).unwrap().count(), 1);
+        assert_eq!(ctx.auto_disconnect_checks, 0);
+        assert_eq!(service.next_auto_disconnect_ns, 6_000_000_002);
+    }
+
+    #[test]
+    fn io_error_is_moved_into_the_disconnect_reason() {
+        #[derive(Debug)]
+        struct Marker;
+        impl std::fmt::Display for Marker {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("marker")
+            }
+        }
+        impl std::error::Error for Marker {}
+
+        let now = Rc::new(Cell::new(1));
+        let mut service = service(ManualTime(now));
+        let handle = service.register(TestEndpointFactory::new(1)).unwrap();
+        service.poll(&mut ()).unwrap().for_each(drop);
+        for event in service.poll(&mut ()).unwrap() {
+            if let IOServiceEvent::Active(active) = event {
+                assert!(
+                    active
+                        .try_with::<()>(|_| Err(io::Error::new(ErrorKind::ConnectionReset, Marker)))
+                        .is_none()
+                );
+            }
+        }
+        let Some(IOServiceEvent::Disconnected {
+            handle: h,
+            reason: DisconnectReason::IO(error),
+        }) = service.poll(&mut ()).unwrap().next()
+        else {
+            panic!("expected an I/O disconnect");
+        };
+        assert_eq!(h, handle);
+        assert_eq!(error.kind(), ErrorKind::ConnectionReset);
+        assert!(error.get_ref().is_some_and(|inner| inner.is::<Marker>()));
     }
 
     #[test]

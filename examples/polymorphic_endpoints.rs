@@ -1,7 +1,8 @@
 use std::io;
 use std::net::SocketAddr;
+use std::time::Duration;
 
-use boomnet::service::endpoint::EndpointFactory;
+use boomnet::service::endpoint::{AutoDisconnect, EndpointFactory};
 use boomnet::service::select::mio::MioSelector;
 use boomnet::service::{IOServiceEvent, IntoIOService};
 use boomnet::stream::mio::{IntoMioStream, MioStream};
@@ -41,6 +42,21 @@ impl EndpointFactory for MarketDataEndpointFactory {
         match self {
             MarketDataEndpointFactory::Ticker(ticker) => ticker.create_endpoint(addr, ctx),
             MarketDataEndpointFactory::Trade(trade) => trade.create_endpoint(addr, ctx),
+        }
+    }
+
+    // forward the automatic disconnection policy as well, otherwise the variants get the defaults
+    fn auto_disconnect_ttl(&mut self, ctx: &mut Self::Context) -> Option<Duration> {
+        match self {
+            MarketDataEndpointFactory::Ticker(ticker) => ticker.auto_disconnect_ttl(ctx),
+            MarketDataEndpointFactory::Trade(trade) => trade.auto_disconnect_ttl(ctx),
+        }
+    }
+
+    fn auto_disconnect(&mut self, endpoint: &mut Self::Endpoint, ctx: &mut Self::Context) -> AutoDisconnect {
+        match self {
+            MarketDataEndpointFactory::Ticker(ticker) => ticker.auto_disconnect(endpoint, ctx),
+            MarketDataEndpointFactory::Trade(trade) => trade.auto_disconnect(endpoint, ctx),
         }
     }
 }

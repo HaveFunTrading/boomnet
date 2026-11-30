@@ -6,6 +6,7 @@ use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use log::warn;
 use smallvec::SmallVec;
 
 use crate::service::dns::{BlockingDnsResolver, DnsQuery, DnsResolver, MAX_ADDRS_PER_QUERY};
@@ -265,7 +266,8 @@ impl<S: Selector, F, TS, D: DnsResolver> IOService<S, F, TS, D> {
     }
 
     /// Specify DNS query timeout. This is only relevant when using asynchronous form of
-    /// [`DnsResolver`].
+    /// [`DnsResolver`]. A query that times out is treated like a failed lookup: the service
+    /// logs a warning and starts a new query on a later [`Self::poll`].
     pub fn with_dns_query_timeout(self, timeout: Duration) -> IOService<S, F, TS, D> {
         Self {
             dns_query_timeout_ns: Some(timeout.as_nanos() as u64),
@@ -314,11 +316,7 @@ impl<S: Selector, F, TS, D: DnsResolver> IOService<S, F, TS, D> {
             .registrations
             .allocate_handle()
             .map_err(|source| IOServiceError::io(None, IOServiceOperation::Register, source))?;
-        let info = factory.connection_info();
-        let query = self
-            .dns_resolver
-            .new_query(info.host(), info.port())
-            .map_err(|source| IOServiceError::io(Some(handle), IOServiceOperation::Resolve, source))?;
+        let query = Self::new_query(&self.dns_resolver, &factory, handle)?;
         let now = self.time_source.current_time_nanos();
         self.registrations.insert(handle, factory, query, now);
         self.pending.push_back(handle);
@@ -341,11 +339,7 @@ impl<S: Selector, F, TS, D: DnsResolver> IOService<S, F, TS, D> {
             .map_err(|source| IOServiceError::io(None, IOServiceOperation::Register, source))?;
         let factory = build_factory(handle)
             .map_err(|source| IOServiceError::io(Some(handle), IOServiceOperation::CreateFactory, source))?;
-        let info = factory.connection_info();
-        let query = self
-            .dns_resolver
-            .new_query(info.host(), info.port())
-            .map_err(|source| IOServiceError::io(Some(handle), IOServiceOperation::Resolve, source))?;
+        let query = Self::new_query(&self.dns_resolver, &factory, handle)?;
         let now = self.time_source.current_time_nanos();
         self.registrations.insert(handle, factory, query, now);
         self.pending.push_back(handle);
@@ -419,6 +413,16 @@ impl<S: Selector, F, TS, D: DnsResolver> IOService<S, F, TS, D> {
         }
     }
 
+    fn new_query(resolver: &D, factory: &F, handle: Handle) -> Result<D::Query, IOServiceError>
+    where
+        F: ConnectionInfoProvider,
+    {
+        let info = factory.connection_info();
+        resolver
+            .new_query(info.host(), info.port())
+            .map_err(|source| IOServiceError::io(Some(handle), IOServiceOperation::Resolve, source))
+    }
+
     #[cold]
     fn check_pending_factories<A>(&mut self, create_endpoint: A) -> Result<Option<Handle>, IOServiceError>
     where
@@ -447,8 +451,19 @@ impl<S: Selector, F, TS, D: DnsResolver> IOService<S, F, TS, D> {
                 message: "queued registration is active",
             });
         };
-        let addrs = Self::resolve_dns(query, *query_started_ns, now, self.dns_query_timeout_ns)
-            .map_err(|source| IOServiceError::io(Some(handle), IOServiceOperation::Resolve, source))?;
+        let addrs = match Self::resolve_dns(query, *query_started_ns, now, self.dns_query_timeout_ns) {
+            Ok(addrs) => addrs,
+            Err(err) => {
+                // A failed lookup is retried with a fresh query; the failed one may be terminal.
+                let info = registration.factory.connection_info();
+                warn!("failed to resolve {}:{} for endpoint {handle:?}, retrying: {err}", info.host(), info.port());
+                registration.state = EndpointState::Pending {
+                    query: Self::new_query(&self.dns_resolver, &registration.factory, handle)?,
+                    query_started_ns: self.time_source.current_time_nanos(),
+                };
+                None
+            }
+        };
         if let Some(addrs) = addrs {
             match create_endpoint(&mut registration.factory, &addrs)
                 .map_err(|source| IOServiceError::io(Some(handle), IOServiceOperation::CreateEndpoint, source))?
@@ -476,13 +491,8 @@ impl<S: Selector, F, TS, D: DnsResolver> IOService<S, F, TS, D> {
                     return Ok(Some(handle));
                 }
                 None => {
-                    let info = registration.factory.connection_info();
-                    let query = self
-                        .dns_resolver
-                        .new_query(info.host(), info.port())
-                        .map_err(|source| IOServiceError::io(Some(handle), IOServiceOperation::Resolve, source))?;
                     registration.state = EndpointState::Pending {
-                        query,
+                        query: Self::new_query(&self.dns_resolver, &registration.factory, handle)?,
                         query_started_ns: self.time_source.current_time_nanos(),
                     };
                 }
@@ -558,13 +568,8 @@ impl<S: Selector, F, TS, D: DnsResolver> IOService<S, F, TS, D> {
         // Prepare the next state before unregistering, so a resolver failure leaves the current
         // endpoint tracked and its disconnect reason available for a retry.
         let pending = if recreate {
-            let info = registration.factory.connection_info();
-            let query = self
-                .dns_resolver
-                .new_query(info.host(), info.port())
-                .map_err(|source| IOServiceError::io(Some(handle), IOServiceOperation::Resolve, source))?;
             Some(EndpointState::Pending {
-                query,
+                query: Self::new_query(&self.dns_resolver, &registration.factory, handle)?,
                 query_started_ns: self.time_source.current_time_nanos(),
             })
         } else {
@@ -1197,18 +1202,115 @@ mod tests {
         assert_eq!(factory.0.connected_addr, Some(RESOLVED[1]));
     }
 
+    /// Fails the first `failures` queries, leaves the next ones pending while `ready` is false, then
+    /// resolves to 127.0.0.1:1234.
+    struct FlakyDns {
+        failures: Rc<Cell<usize>>,
+        ready: Rc<Cell<bool>>,
+        queries: Rc<Cell<usize>>,
+    }
+
+    struct FlakyQuery {
+        fail: bool,
+        ready: Rc<Cell<bool>>,
+    }
+
+    impl DnsResolver for FlakyDns {
+        type Query = FlakyQuery;
+
+        fn new_query(&self, _host: impl AsRef<str>, _port: u16) -> io::Result<Self::Query> {
+            self.queries.set(self.queries.get() + 1);
+            let fail = self.failures.get() > 0;
+            self.failures.set(self.failures.get().saturating_sub(1));
+            Ok(FlakyQuery {
+                fail,
+                ready: self.ready.clone(),
+            })
+        }
+    }
+
+    impl DnsQuery for FlakyQuery {
+        fn poll(&mut self) -> io::Result<impl IntoIterator<Item = SocketAddr>> {
+            if self.fail {
+                return Err(io::Error::new(ErrorKind::NotFound, "lookup failed"));
+            }
+            if !self.ready.get() {
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            Ok([SocketAddr::from(([127, 0, 0, 1], 1234))])
+        }
+    }
+
+    type FlakyService = IOService<TestSelector, TestEndpointFactory, ManualTime, FlakyDns>;
+
+    fn flaky_service(
+        now: &Rc<Cell<u64>>,
+        failures: usize,
+        ready: bool,
+    ) -> (FlakyService, Rc<Cell<usize>>, Rc<Cell<bool>>) {
+        let queries = Rc::new(Cell::new(0));
+        let ready = Rc::new(Cell::new(ready));
+        let dns = FlakyDns {
+            failures: Rc::new(Cell::new(failures)),
+            ready: ready.clone(),
+            queries: queries.clone(),
+        };
+        (IOService::new(TestSelector::default(), ManualTime(now.clone()), dns), queries, ready)
+    }
+
     #[test]
-    fn empty_resolution_is_a_resolve_error() {
+    fn failed_resolution_is_retried_with_a_new_query() {
+        let now = Rc::new(Cell::new(1));
+        let (mut service, queries, _) = flaky_service(&now, 2, true);
+        let handle = service.register(TestEndpointFactory::new(1)).unwrap();
+        assert_eq!(queries.get(), 1);
+
+        // Each failure replaces the query and waits for the creation throttle.
+        assert_eq!(service.poll(&mut ()).unwrap().count(), 0);
+        assert_eq!(queries.get(), 2);
+        assert_eq!(service.poll(&mut ()).unwrap().count(), 0);
+        assert_eq!(queries.get(), 2);
+        now.set(1_000_000_002);
+        assert_eq!(service.poll(&mut ()).unwrap().count(), 0);
+        assert_eq!(queries.get(), 3);
+        assert_eq!(service.pending().next().unwrap().1.create_attempts, 0);
+
+        now.set(2_000_000_003);
+        assert!(
+            matches!(service.poll(&mut ()).unwrap().next(), Some(IOServiceEvent::Connected { handle: h }) if h == handle)
+        );
+        assert_eq!(queries.get(), 3);
+    }
+
+    #[test]
+    fn timed_out_resolution_is_retried_with_a_new_query() {
+        let now = Rc::new(Cell::new(1));
+        let (service, queries, ready) = flaky_service(&now, 0, false);
+        let mut service = service.with_dns_query_timeout(Duration::from_secs(5));
+        let handle = service.register(TestEndpointFactory::new(1)).unwrap();
+        assert_eq!(service.poll(&mut ()).unwrap().count(), 0);
+        assert_eq!(queries.get(), 1);
+
+        now.set(5_000_000_002);
+        assert_eq!(service.poll(&mut ()).unwrap().count(), 0);
+        assert_eq!(queries.get(), 2);
+
+        // The new query's timeout starts when it was created.
+        ready.set(true);
+        now.set(6_000_000_003);
+        assert!(
+            matches!(service.poll(&mut ()).unwrap().next(), Some(IOServiceEvent::Connected { handle: h }) if h == handle)
+        );
+        assert_eq!(queries.get(), 2);
+    }
+
+    #[test]
+    fn empty_resolution_is_retried() {
         let now = Rc::new(Cell::new(1));
         let mut service = IOService::new(TestSelector::default(), ManualTime(now), EmptyDns);
         service.register(TestEndpointFactory::new(1)).unwrap();
-        assert!(matches!(
-            service.poll(&mut ()),
-            Err(IOServiceError::IO {
-                operation: IOServiceOperation::Resolve,
-                ..
-            })
-        ));
+        assert_eq!(service.poll(&mut ()).unwrap().count(), 0);
+        assert_eq!(service.pending().next().unwrap().1.create_attempts, 0);
     }
 
     #[test]

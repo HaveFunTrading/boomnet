@@ -77,6 +77,20 @@ pub use cares::{CaresDnsQuery, CaresDnsResolver};
 pub(crate) const MAX_ADDRS_PER_QUERY: usize = 32;
 const MAX_HOSTNAME_LEN_BEFORE_SPILL: usize = 64;
 
+type Addrs = SmallVec<[SocketAddr; MAX_ADDRS_PER_QUERY]>;
+
+/// Return a completed query's outcome again. Errors are rebuilt from their kind and message.
+fn replay(outcome: &io::Result<Addrs>) -> io::Result<Addrs> {
+    match outcome {
+        Ok(addrs) => Ok(addrs.clone()),
+        Err(err) => Err(io::Error::new(err.kind(), err.to_string())),
+    }
+}
+
+fn lookup(host: &str, port: u16) -> io::Result<Addrs> {
+    Ok((host, port).to_socket_addrs()?.take(MAX_ADDRS_PER_QUERY).collect())
+}
+
 /// A resolver capable of creating DNS queries.
 ///
 /// Implementors return a [`DnsQuery`] that can be polled for results.
@@ -96,6 +110,9 @@ pub trait DnsResolver {
 pub trait DnsQuery {
     /// Try to obtain resolved addresses. If `Err(WouldBlock)` is returned it means the result
     /// is not ready and the user should call `poll` again.
+    ///
+    /// Any other result is final: later calls return the same addresses or an error of the same
+    /// kind and message. Start a new query to retry a failed lookup.
     fn poll(&mut self) -> io::Result<impl IntoIterator<Item = SocketAddr>>;
 }
 
@@ -109,16 +126,16 @@ impl DnsResolver for BlockingDnsResolver {
         Ok(BlockingDnsQuery {
             host: host.as_ref().into(),
             port,
-            addrs: None,
+            outcome: None,
         })
     }
 }
 
-/// A blocking DNS query.
+/// A blocking DNS query. The first [`DnsQuery::poll`] performs the lookup on the calling thread.
 pub struct BlockingDnsQuery {
     host: SmallString<[u8; MAX_HOSTNAME_LEN_BEFORE_SPILL]>,
     port: u16,
-    addrs: Option<SmallVec<[SocketAddr; MAX_ADDRS_PER_QUERY]>>,
+    outcome: Option<io::Result<Addrs>>,
 }
 
 impl Display for BlockingDnsQuery {
@@ -129,14 +146,7 @@ impl Display for BlockingDnsQuery {
 
 impl DnsQuery for BlockingDnsQuery {
     fn poll(&mut self) -> io::Result<impl IntoIterator<Item = SocketAddr>> {
-        let addrs = self.addrs.get_or_insert_with(|| {
-            (&*self.host, self.port)
-                .to_socket_addrs()
-                .unwrap()
-                .take(MAX_ADDRS_PER_QUERY)
-                .collect()
-        });
-        Ok(addrs.clone())
+        replay(self.outcome.get_or_insert_with(|| lookup(&self.host, self.port)))
     }
 }
 
@@ -277,17 +287,17 @@ impl DnsResolver for AsyncDnsResolver {
 pub struct AsyncDnsQuery {
     host: SmallString<[u8; MAX_HOSTNAME_LEN_BEFORE_SPILL]>,
     port: u16,
-    response: std::sync::mpsc::Receiver<DnsResponse>,
-    addrs: Option<SmallVec<[SocketAddr; MAX_ADDRS_PER_QUERY]>>,
+    response: std::sync::mpsc::Receiver<io::Result<Addrs>>,
+    outcome: Option<io::Result<Addrs>>,
 }
 
 impl AsyncDnsQuery {
-    fn new(host: impl AsRef<str>, port: u16, response: std::sync::mpsc::Receiver<DnsResponse>) -> Self {
+    fn new(host: impl AsRef<str>, port: u16, response: std::sync::mpsc::Receiver<io::Result<Addrs>>) -> Self {
         Self {
             host: host.as_ref().into(),
             port,
             response,
-            addrs: None,
+            outcome: None,
         }
     }
 }
@@ -300,24 +310,19 @@ impl Display for AsyncDnsQuery {
 
 impl DnsQuery for AsyncDnsQuery {
     fn poll(&mut self) -> io::Result<impl IntoIterator<Item = SocketAddr>> {
-        if let Some(addrs) = self.addrs.as_ref() {
-            let addrs = addrs.clone();
-            return Ok(addrs);
+        if let Some(outcome) = &self.outcome {
+            return replay(outcome);
         }
-        match self.response.try_recv() {
-            Ok(res) => {
-                self.addrs = Some(res.addrs);
-                Ok(self.addrs.as_ref().unwrap().clone())
-            }
-            Err(TryRecvError::Empty) => Err(ErrorKind::WouldBlock.into()),
-            Err(TryRecvError::Disconnected) => Err(io::Error::other("channel disconnected")),
-        }
+        let outcome = match self.response.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => return Err(ErrorKind::WouldBlock.into()),
+            Err(TryRecvError::Disconnected) => Err(io::Error::other("dns worker stopped without a result")),
+        };
+        replay(self.outcome.insert(outcome))
     }
 }
 
-struct DnsWorker {
-    requests: std::sync::mpsc::Receiver<DnsRequest>,
-}
+struct DnsWorker;
 
 impl DnsWorker {
     fn start_on_thread(
@@ -330,37 +335,18 @@ impl DnsWorker {
                 core_affinity::set_for_current(core_id);
                 info!("successfully pinned current thread to core {}", core_id.id);
             }
-            let mut worker = Self { requests };
-            loop {
-                match worker.poll() {
-                    Ok(_) => {}
-                    Err(err) => panic!("dns worker error: {}", err),
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
+            // Runs until the resolver, and with it the request sender, is dropped.
+            for request in requests {
+                let outcome = lookup(&request.host, request.port);
+                // The query may have been dropped while the lookup ran.
+                let _ = request.response_channel.try_send(outcome);
             }
         })
-    }
-
-    fn poll(&mut self) -> io::Result<()> {
-        match self.requests.try_recv() {
-            Ok(req) => {
-                let addrs = (&*req.host, req.port)
-                    .to_socket_addrs()?
-                    .take(MAX_ADDRS_PER_QUERY)
-                    .collect();
-                req.response_channel
-                    .try_send(DnsResponse { addrs })
-                    .map_err(io::Error::other)?;
-                Ok(())
-            }
-            Err(TryRecvError::Empty) => Ok(()),
-            Err(TryRecvError::Disconnected) => Err(io::Error::other("channel disconnected")),
-        }
     }
 }
 
 struct DnsRequest {
-    response_channel: std::sync::mpsc::SyncSender<DnsResponse>,
+    response_channel: std::sync::mpsc::SyncSender<io::Result<Addrs>>,
     host: SmallString<[u8; MAX_HOSTNAME_LEN_BEFORE_SPILL]>,
     port: u16,
 }
@@ -371,14 +357,44 @@ impl Display for DnsRequest {
     }
 }
 
-struct DnsResponse {
-    addrs: SmallVec<[SocketAddr; MAX_ADDRS_PER_QUERY]>,
-}
-
 #[cfg(test)]
 mod tests {
     use crate::service::dns::{AsyncDnsResolver, BlockingDnsResolver, DnsQuery, DnsResolver};
-    use std::io::ErrorKind;
+    use std::io::{self, ErrorKind};
+    use std::net::SocketAddr;
+    use std::time::{Duration, Instant};
+
+    fn wait<Q: DnsQuery>(query: &mut Q) -> io::Result<Vec<SocketAddr>> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match query.poll() {
+                Err(err) if err.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                result => return result.map(|addrs| addrs.into_iter().collect()),
+            }
+        }
+    }
+
+    #[test]
+    fn blocking_failure_is_returned_and_repeated() {
+        let mut query = BlockingDnsResolver.new_query("", 443).unwrap();
+        let first = wait(&mut query).unwrap_err();
+        let second = wait(&mut query).unwrap_err();
+        assert_eq!((first.kind(), first.to_string()), (second.kind(), second.to_string()));
+    }
+
+    #[test]
+    fn async_worker_survives_failed_and_dropped_queries() {
+        let resolver = AsyncDnsResolver::new().unwrap();
+        let mut failed = resolver.new_query("", 443).unwrap();
+        let first = wait(&mut failed).unwrap_err();
+        assert_ne!(first.kind(), ErrorKind::WouldBlock);
+        assert_eq!(wait(&mut failed).unwrap_err().to_string(), first.to_string());
+        drop(resolver.new_query("127.0.0.2", 443).unwrap());
+        let mut query = resolver.new_query("127.0.0.1", 443).unwrap();
+        assert_eq!(wait(&mut query).unwrap(), ["127.0.0.1:443".parse().unwrap()]);
+    }
 
     #[test]
     #[ignore]

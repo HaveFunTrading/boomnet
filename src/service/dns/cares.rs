@@ -1,19 +1,21 @@
-use super::{DnsQuery, DnsResolver, MAX_ADDRS_PER_QUERY, MAX_HOSTNAME_LEN_BEFORE_SPILL};
-use polling::{Event, Events, Poller};
+use super::{Addrs, DnsQuery, DnsResolver, MAX_ADDRS_PER_QUERY, MAX_HOSTNAME_LEN_BEFORE_SPILL, replay};
+use c_ares::{AddrInfoFlags, AddrInfoHints, AddressFamily, FdEventFlags, FdEvents, ProcessFlags};
 use smallstr::SmallString;
 use smallvec::SmallVec;
 use std::fmt::{Display, Formatter};
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
-use std::num::NonZeroUsize;
-use std::os::fd::BorrowedFd;
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::time::Duration;
+
+/// Most sockets `c-ares` reports through [`c_ares::Channel::sockets`].
+const MAX_SOCKETS: usize = 16;
 
 /// Caller-driven asynchronous DNS resolver backed by `c-ares`.
 ///
 /// Each query owns its resolver channel and performs non-blocking DNS I/O when
 /// [`DnsQuery::poll`] is called. No worker or event-loop thread is created.
+///
+/// Queries ask for IPv4 addresses only and keep them in the order the DNS server returned them.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CaresDnsResolver;
 
@@ -32,18 +34,14 @@ impl DnsResolver for CaresDnsResolver {
     }
 }
 
-type CaresResponse = io::Result<SmallVec<[SocketAddr; MAX_ADDRS_PER_QUERY]>>;
-
 /// A caller-driven, non-blocking DNS query produced by [`CaresDnsResolver`].
 ///
 /// Calling [`DnsQuery::poll`] checks the DNS sockets without waiting and lets
 /// `c-ares` process any ready I/O or expired timeouts.
 pub struct CaresDnsQuery {
     channel: c_ares::Channel,
-    poller: Poller,
-    events: Events,
-    response: Receiver<CaresResponse>,
-    addrs: Option<SmallVec<[SocketAddr; MAX_ADDRS_PER_QUERY]>>,
+    response: Receiver<io::Result<Addrs>>,
+    outcome: Option<io::Result<Addrs>>,
     host: SmallString<[u8; MAX_HOSTNAME_LEN_BEFORE_SPILL]>,
     port: u16,
 }
@@ -52,13 +50,14 @@ impl CaresDnsQuery {
     fn new(host: impl AsRef<str>, port: u16) -> io::Result<Self> {
         let host: SmallString<[u8; MAX_HOSTNAME_LEN_BEFORE_SPILL]> = host.as_ref().into();
         let mut channel = c_ares::Channel::new().map_err(cares_error)?;
-        let poller = Poller::new()?;
-        let events = Events::with_capacity(NonZeroUsize::MIN);
         let (response_tx, response) = std::sync::mpsc::sync_channel(1);
         let mut service_buffer = itoa::Buffer::new();
         let service = service_buffer.format(port);
-        let hints = c_ares::AddrInfoHints {
-            flags: c_ares::AddrInfoFlags::NUMERICSERV,
+        // IPv4 only: endpoints bind IPv4 interfaces. NOSORT keeps the server's order and skips
+        // the RFC 6724 sort, which connects a UDP socket per address; the factory picks the address.
+        let hints = AddrInfoHints {
+            flags: AddrInfoFlags::NUMERICSERV | AddrInfoFlags::NOSORT,
+            family: Some(AddressFamily::INET),
             ..Default::default()
         };
 
@@ -75,21 +74,18 @@ impl CaresDnsQuery {
 
         Ok(Self {
             channel,
-            poller,
-            events,
             response,
-            addrs: None,
+            outcome: None,
             host,
             port,
         })
     }
 
-    fn try_response(&mut self) -> io::Result<Option<SmallVec<[SocketAddr; MAX_ADDRS_PER_QUERY]>>> {
+    fn try_response(&mut self) -> Option<io::Result<Addrs>> {
         match self.response.try_recv() {
-            Ok(Ok(addrs)) => Ok(Some(addrs)),
-            Ok(Err(err)) => Err(err),
-            Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) => Err(io::Error::other("c-ares callback disconnected")),
+            Ok(outcome) => Some(outcome),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(io::Error::other("c-ares query ended without a result"))),
         }
     }
 }
@@ -102,101 +98,59 @@ impl Display for CaresDnsQuery {
 
 impl DnsQuery for CaresDnsQuery {
     fn poll(&mut self) -> io::Result<impl IntoIterator<Item = SocketAddr>> {
-        if let Some(addrs) = self.addrs.as_ref() {
-            return Ok(addrs.clone());
+        if let Some(outcome) = &self.outcome {
+            return replay(outcome);
         }
-        if let Some(addrs) = self.try_response()? {
-            self.addrs = Some(addrs);
-            return Ok(self.addrs.as_ref().unwrap().clone());
-        }
-
-        poll_cares_channel(&mut self.channel, &self.poller, &mut self.events)?;
-        match self.try_response()? {
-            Some(addrs) => {
-                self.addrs = Some(addrs);
-                Ok(self.addrs.as_ref().unwrap().clone())
-            }
-            None => Err(ErrorKind::WouldBlock.into()),
-        }
-    }
-}
-
-fn poll_cares_channel(channel: &mut c_ares::Channel, poller: &Poller, events: &mut Events) -> io::Result<()> {
-    let sockets = channel.sockets();
-    let mut registered = 0;
-    for (socket, readable, writable) in sockets.iter() {
-        let key = match socket_key(socket) {
-            Ok(key) => key,
-            Err(err) => {
-                let _ = delete_sockets(poller, sockets.iter().take(registered));
-                return Err(err);
+        // Numeric hosts complete inside get_addrinfo, before the first poll.
+        let outcome = match self.try_response() {
+            Some(outcome) => outcome,
+            None => {
+                poll_cares_channel(&mut self.channel)?;
+                self.try_response().ok_or(ErrorKind::WouldBlock)?
             }
         };
-        let event = Event::new(key, readable, writable);
-        // SAFETY: c-ares owns the socket. It is removed from the poller before
-        // c-ares is allowed to process and potentially close it.
-        if let Err(err) = unsafe { poller.add(socket, event) } {
-            let _ = delete_sockets(poller, sockets.iter().take(registered));
-            return Err(err);
-        }
-        registered += 1;
+        replay(self.outcome.insert(outcome))
     }
-
-    if registered == 0 {
-        channel.process_fd(None, None);
-        return Ok(());
-    }
-
-    events.clear();
-    let ready = match poller.wait(events, Some(Duration::ZERO)) {
-        Ok(_) => events
-            .iter()
-            .next()
-            .map(|event| {
-                c_ares::Socket::try_from(event.key)
-                    .map(|socket| (socket, event.readable, event.writable))
-                    .map_err(|_| io::Error::other("c-ares socket does not fit its platform type"))
-            })
-            .transpose(),
-        Err(err) => Err(err),
-    };
-
-    let delete_result = delete_sockets(poller, sockets.iter());
-    let ready = ready?;
-    delete_result?;
-
-    if let Some((socket, readable, writable)) = ready {
-        // Processing one socket can complete the query and close the others.
-        // Any additional readiness will be rediscovered by the next call.
-        channel.process_fd(readable.then_some(socket), writable.then_some(socket));
-    } else {
-        channel.process_fd(None, None);
-    }
-    Ok(())
 }
 
-fn delete_sockets(poller: &Poller, sockets: impl Iterator<Item = (c_ares::Socket, bool, bool)>) -> io::Result<()> {
-    let mut first_error = None;
-    for (socket, _, _) in sockets {
-        let source = unsafe { borrow_socket(socket) };
-        if let Err(err) = poller.delete(source)
-            && first_error.is_none()
-        {
-            first_error = Some(err);
+/// Check the channel's sockets without waiting, then let `c-ares` handle the ready ones and any
+/// expired timeouts.
+fn poll_cares_channel(channel: &mut c_ares::Channel) -> io::Result<()> {
+    let mut fds: SmallVec<[libc::pollfd; MAX_SOCKETS]> = channel
+        .sockets()
+        .iter()
+        .map(|(fd, readable, writable)| libc::pollfd {
+            fd,
+            events: if readable { libc::POLLIN } else { 0 } | if writable { libc::POLLOUT } else { 0 },
+            revents: 0,
+        })
+        .collect();
+    if !fds.is_empty() {
+        // SAFETY: `fds` is a valid array of `fds.len()` pollfd entries.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 0) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != ErrorKind::Interrupted {
+                return Err(err);
+            }
+            fds.clear();
         }
     }
-    match first_error {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
-}
-
-fn socket_key(socket: c_ares::Socket) -> io::Result<usize> {
-    usize::try_from(socket).map_err(|_| io::Error::other("c-ares returned an invalid socket"))
-}
-
-unsafe fn borrow_socket(socket: c_ares::Socket) -> impl polling::AsSource {
-    unsafe { BorrowedFd::borrow_raw(socket) }
+    let events: SmallVec<[FdEvents; MAX_SOCKETS]> = fds
+        .iter()
+        .filter_map(|fd| {
+            let mut flags = FdEventFlags::empty();
+            // c-ares reads to discover errors and hangups.
+            if fd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                flags |= FdEventFlags::READ;
+            }
+            if fd.revents & libc::POLLOUT != 0 {
+                flags |= FdEventFlags::WRITE;
+            }
+            (!flags.is_empty()).then(|| FdEvents::new(fd.fd, flags))
+        })
+        .collect();
+    channel.process_fds(&events, ProcessFlags::empty()).map_err(cares_error)
 }
 
 fn cares_error(err: c_ares::Error) -> io::Error {
@@ -212,6 +166,7 @@ fn cares_error(err: c_ares::Error) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn should_resolve_numeric_address() {
@@ -221,22 +176,42 @@ mod tests {
         assert_eq!(addrs, ["127.0.0.1:443".parse().unwrap()]);
     }
 
+    fn wait(query: &mut CaresDnsQuery) -> io::Result<Vec<SocketAddr>> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match query.poll() {
+                Err(err) if err.kind() == ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                result => return result.map(|addrs| addrs.into_iter().collect()),
+            }
+        }
+    }
+
+    #[test]
+    fn should_resolve_ipv4_only() {
+        let resolver = CaresDnsResolver::new();
+        let addrs = wait(&mut resolver.new_query("localhost", 443).unwrap()).unwrap();
+        assert!(!addrs.is_empty());
+        assert!(addrs.iter().all(|addr| addr.is_ipv4() && addr.port() == 443), "{addrs:?}");
+        assert!(wait(&mut resolver.new_query("::1", 443).unwrap()).is_err());
+    }
+
+    #[test]
+    fn failure_is_returned_and_repeated() {
+        let mut query = CaresDnsResolver::new().new_query("", 443).unwrap();
+        let first = wait(&mut query).unwrap_err();
+        let second = wait(&mut query).unwrap_err();
+        assert_eq!((first.kind(), first.to_string()), (second.kind(), second.to_string()));
+    }
+
     #[test]
     #[ignore]
     fn should_resolve_dns() {
         let resolver = CaresDnsResolver::new();
-        let mut query = resolver.new_query("example.com", 443).unwrap();
-        loop {
-            match query.poll() {
-                Ok(addrs) => {
-                    assert!(addrs.into_iter().all(|addr| addr.port() == 443));
-                    break;
-                }
-                Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Err(err) => panic!("DNS query failed: {err}"),
-            }
-        }
+        let addrs = wait(&mut resolver.new_query("example.com", 443).unwrap()).unwrap();
+        assert!(addrs.iter().all(|addr| addr.is_ipv4() && addr.port() == 443), "{addrs:?}");
+        let err = wait(&mut resolver.new_query("does-not-exist.invalid", 443).unwrap()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
     }
 }

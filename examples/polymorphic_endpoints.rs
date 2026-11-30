@@ -29,6 +29,14 @@ impl EndpointFactory for MarketDataEndpointFactory {
     type Context = ();
     type Endpoint = Websocket<TlsStream<MioStream>>;
 
+    // forward address selection too, otherwise the variants get the default (first address)
+    fn select_address(&mut self, addrs: &[SocketAddr], ctx: &mut Self::Context) -> Option<SocketAddr> {
+        match self {
+            MarketDataEndpointFactory::Ticker(ticker) => ticker.select_address(addrs, ctx),
+            MarketDataEndpointFactory::Trade(trade) => trade.select_address(addrs, ctx),
+        }
+    }
+
     fn create_endpoint(&mut self, addr: SocketAddr, ctx: &mut Self::Context) -> io::Result<Option<Self::Endpoint>> {
         match self {
             MarketDataEndpointFactory::Ticker(ticker) => ticker.create_endpoint(addr, ctx),

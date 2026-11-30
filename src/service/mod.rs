@@ -6,7 +6,9 @@ use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use crate::service::dns::{BlockingDnsResolver, DnsQuery, DnsResolver};
+use smallvec::SmallVec;
+
+use crate::service::dns::{BlockingDnsResolver, DnsQuery, DnsResolver, MAX_ADDRS_PER_QUERY};
 use crate::service::endpoint::{DisconnectReason, EndpointFactory};
 use crate::service::error::IOServiceOperation;
 use crate::service::registration::{ActiveState, EndpointState, Registration, Registrations};
@@ -399,16 +401,19 @@ impl<S: Selector, F, TS, D: DnsResolver> IOService<S, F, TS, D> {
         created_time_ns: u64,
         now: u64,
         timeout: Option<u64>,
-    ) -> io::Result<Option<SocketAddr>> {
+    ) -> io::Result<Option<SmallVec<[SocketAddr; MAX_ADDRS_PER_QUERY]>>> {
         if timeout.is_some_and(|timeout| now > created_time_ns.saturating_add(timeout)) {
             return Err(io::Error::new(ErrorKind::TimedOut, "dns resolution timed out"));
         }
         match query.poll() {
-            Ok(addrs) => addrs
-                .into_iter()
-                .next()
-                .map(Some)
-                .ok_or_else(|| io::Error::other("dns resolution did not return any address")),
+            Ok(addrs) => {
+                let addrs: SmallVec<[SocketAddr; MAX_ADDRS_PER_QUERY]> =
+                    addrs.into_iter().take(MAX_ADDRS_PER_QUERY).collect();
+                if addrs.is_empty() {
+                    return Err(io::Error::other("dns resolution did not return any address"));
+                }
+                Ok(Some(addrs))
+            }
             Err(err) if err.kind() == ErrorKind::WouldBlock => Ok(None),
             Err(err) => Err(err),
         }
@@ -419,7 +424,7 @@ impl<S: Selector, F, TS, D: DnsResolver> IOService<S, F, TS, D> {
     where
         F: ConnectionInfoProvider,
         TS: TimeSource,
-        A: FnOnce(&mut F, SocketAddr) -> io::Result<Option<S::Target>>,
+        A: FnOnce(&mut F, &[SocketAddr]) -> io::Result<Option<S::Target>>,
     {
         let now = self.time_source.current_time_nanos();
         if now <= self.next_endpoint_create_time_ns {
@@ -442,10 +447,10 @@ impl<S: Selector, F, TS, D: DnsResolver> IOService<S, F, TS, D> {
                 message: "queued registration is active",
             });
         };
-        let addr = Self::resolve_dns(query, *query_started_ns, now, self.dns_query_timeout_ns)
+        let addrs = Self::resolve_dns(query, *query_started_ns, now, self.dns_query_timeout_ns)
             .map_err(|source| IOServiceError::io(Some(handle), IOServiceOperation::Resolve, source))?;
-        if let Some(addr) = addr {
-            match create_endpoint(&mut registration.factory, addr)
+        if let Some(addrs) = addrs {
+            match create_endpoint(&mut registration.factory, &addrs)
                 .map_err(|source| IOServiceError::io(Some(handle), IOServiceOperation::CreateEndpoint, source))?
             {
                 Some(mut endpoint) => {
@@ -620,8 +625,11 @@ where
         } else if self.pending.is_empty() {
             None
         } else {
-            self.check_pending_factories(|factory, addr| factory.create_endpoint(addr, ctx))?
-                .map(|handle| LifecycleEvent::Connected { handle })
+            self.check_pending_factories(|factory, addrs| match factory.select_address(addrs, ctx) {
+                Some(addr) => factory.create_endpoint(addr, ctx),
+                None => Ok(None),
+            })?
+            .map(|handle| LifecycleEvent::Connected { handle })
         };
 
         if let Some(lifecycle) = lifecycle {
@@ -756,6 +764,7 @@ mod tests {
         defer_create: bool,
         fail_create: bool,
         create_attempts: usize,
+        connected_addr: Option<SocketAddr>,
     }
 
     impl TestEndpointFactory {
@@ -768,6 +777,7 @@ mod tests {
                 defer_create: false,
                 fail_create: false,
                 create_attempts: 0,
+                connected_addr: None,
             }
         }
 
@@ -792,10 +802,11 @@ mod tests {
 
         fn create_endpoint(
             &mut self,
-            _addr: SocketAddr,
+            addr: SocketAddr,
             _ctx: &mut Self::Context,
         ) -> io::Result<Option<Self::Endpoint>> {
             self.create_attempts += 1;
+            self.connected_addr = Some(addr);
             if std::mem::take(&mut self.defer_create) {
                 return Ok(None);
             }
@@ -1056,6 +1067,148 @@ mod tests {
             }
             Ok([SocketAddr::from(([127, 0, 0, 1], 1234))])
         }
+    }
+
+    const RESOLVED: [SocketAddr; 3] = [
+        SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)), 443),
+        SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2)), 443),
+        SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 3)), 443),
+    ];
+
+    struct MultiDns(Rc<Cell<usize>>);
+    struct MultiQuery;
+
+    impl DnsResolver for MultiDns {
+        type Query = MultiQuery;
+
+        fn new_query(&self, _host: impl AsRef<str>, _port: u16) -> io::Result<Self::Query> {
+            self.0.set(self.0.get() + 1);
+            Ok(MultiQuery)
+        }
+    }
+
+    impl DnsQuery for MultiQuery {
+        fn poll(&mut self) -> io::Result<impl IntoIterator<Item = SocketAddr>> {
+            Ok(RESOLVED)
+        }
+    }
+
+    struct EmptyDns;
+    struct EmptyQuery;
+
+    impl DnsResolver for EmptyDns {
+        type Query = EmptyQuery;
+
+        fn new_query(&self, _host: impl AsRef<str>, _port: u16) -> io::Result<Self::Query> {
+            Ok(EmptyQuery)
+        }
+    }
+
+    impl DnsQuery for EmptyQuery {
+        fn poll(&mut self) -> io::Result<impl IntoIterator<Item = SocketAddr>> {
+            Ok([])
+        }
+    }
+
+    #[derive(Default)]
+    struct SelectionContext {
+        choice: Option<usize>,
+        offered: Vec<Vec<SocketAddr>>,
+    }
+
+    struct SelectingFactory(TestEndpointFactory);
+
+    impl ConnectionInfoProvider for SelectingFactory {
+        fn connection_info(&self) -> &crate::stream::ConnectionInfo {
+            self.0.connection_info()
+        }
+    }
+
+    impl EndpointFactory for SelectingFactory {
+        type Endpoint = TestEndpoint;
+        type Context = SelectionContext;
+
+        fn select_address(&mut self, addrs: &[SocketAddr], ctx: &mut Self::Context) -> Option<SocketAddr> {
+            ctx.offered.push(addrs.to_vec());
+            ctx.choice.map(|index| addrs[index])
+        }
+
+        fn create_endpoint(
+            &mut self,
+            addr: SocketAddr,
+            _ctx: &mut Self::Context,
+        ) -> io::Result<Option<Self::Endpoint>> {
+            self.0.create_endpoint(addr, &mut ())
+        }
+    }
+
+    #[test]
+    fn default_selection_connects_to_the_first_resolved_address() {
+        let now = Rc::new(Cell::new(1));
+        let mut service = IOService::new(TestSelector::default(), ManualTime(now), MultiDns(Rc::default()));
+        let handle = service.register(TestEndpointFactory::new(1)).unwrap();
+        assert!(
+            matches!(service.poll(&mut ()).unwrap().next(), Some(IOServiceEvent::Connected { handle: h }) if h == handle)
+        );
+        let (_, _, factory) = service.iter().next().unwrap();
+        assert_eq!(factory.connected_addr, Some(RESOLVED[0]));
+    }
+
+    #[test]
+    fn factory_selects_from_every_resolved_address() {
+        let now = Rc::new(Cell::new(1));
+        let mut service = IOService::new(TestSelector::default(), ManualTime(now), MultiDns(Rc::default()));
+        let handle = service.register(SelectingFactory(TestEndpointFactory::new(1))).unwrap();
+        let mut ctx = SelectionContext {
+            choice: Some(2),
+            ..SelectionContext::default()
+        };
+        assert!(
+            matches!(service.poll(&mut ctx).unwrap().next(), Some(IOServiceEvent::Connected { handle: h }) if h == handle)
+        );
+        assert_eq!(ctx.offered, [RESOLVED.to_vec()]);
+        let (_, _, factory) = service.iter().next().unwrap();
+        assert_eq!(factory.0.connected_addr, Some(RESOLVED[2]));
+    }
+
+    #[test]
+    fn declined_selection_defers_and_resolves_again() {
+        let now = Rc::new(Cell::new(1));
+        let queries = Rc::new(Cell::new(0));
+        let mut service = IOService::new(TestSelector::default(), ManualTime(now.clone()), MultiDns(queries.clone()));
+        let handle = service.register(SelectingFactory(TestEndpointFactory::new(1))).unwrap();
+        let mut ctx = SelectionContext::default();
+
+        assert_eq!(service.poll(&mut ctx).unwrap().count(), 0);
+        assert_eq!(ctx.offered.len(), 1);
+        assert_eq!(service.pending().next().unwrap().1.0.create_attempts, 0);
+        assert_eq!(queries.get(), 2, "a declined selection starts a new DNS query");
+
+        // The next attempt waits for the creation throttle, then offers the fresh result.
+        ctx.choice = Some(1);
+        assert_eq!(service.poll(&mut ctx).unwrap().count(), 0);
+        assert_eq!(ctx.offered.len(), 1);
+        now.set(1 + ENDPOINT_CREATION_THROTTLE_NS + 1);
+        assert!(
+            matches!(service.poll(&mut ctx).unwrap().next(), Some(IOServiceEvent::Connected { handle: h }) if h == handle)
+        );
+        assert_eq!(ctx.offered.len(), 2);
+        let (_, _, factory) = service.iter().next().unwrap();
+        assert_eq!(factory.0.connected_addr, Some(RESOLVED[1]));
+    }
+
+    #[test]
+    fn empty_resolution_is_a_resolve_error() {
+        let now = Rc::new(Cell::new(1));
+        let mut service = IOService::new(TestSelector::default(), ManualTime(now), EmptyDns);
+        service.register(TestEndpointFactory::new(1)).unwrap();
+        assert!(matches!(
+            service.poll(&mut ()),
+            Err(IOServiceError::IO {
+                operation: IOServiceOperation::Resolve,
+                ..
+            })
+        ));
     }
 
     #[test]

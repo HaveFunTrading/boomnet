@@ -230,6 +230,22 @@ without allocating an intermediate event collection.
 See [the context example](examples/io_service_with_context.rs) for a complete implementation that
 shares lifecycle counters across endpoints.
 
+### Choosing the address
+
+The resolver returns every address for the host, and an ALB or other load-balanced name usually has several. By
+default the service connects to the first. Override `select_address` to choose from all of them, for example to
+avoid an address that performed badly or to spread connections across addresses. Return `None` to defer; the
+service resolves again and asks on a later attempt:
+
+```rust
+fn select_address(&mut self, addrs: &[SocketAddr], ctx: &mut Self::Context) -> Option<SocketAddr> {
+    addrs.iter().copied().find(|addr| !ctx.avoided.contains(&addr.ip()))
+}
+```
+
+A factory that wraps others, such as an enum of factories, must forward `select_address` as well as
+`create_endpoint`. See [the polymorphic example](examples/polymorphic_endpoints.rs).
+
 ## Features
 The framework feature set is modular, allowing for tailored functionality based on project needs.
 

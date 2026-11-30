@@ -17,6 +17,16 @@ pub trait EndpointFactory: ConnectionInfoProvider {
     /// Shared state borrowed during lifecycle callbacks. Use `()` when no context is needed.
     type Context;
 
+    /// Choose the address to connect to from every address the DNS query returned, in resolver order.
+    /// The service then passes the choice to [`EndpointFactory::create_endpoint`].
+    ///
+    /// Return `None` to defer creation; the service re-resolves and asks again on a later attempt.
+    /// The default returns the first address. A factory that wraps others, such as an enum of
+    /// factories, must forward this call, or its variants get the default.
+    fn select_address(&mut self, addrs: &[SocketAddr], _ctx: &mut Self::Context) -> Option<SocketAddr> {
+        addrs.first().copied()
+    }
+
     /// Create an endpoint using the resolved address, on initial connection or reconnection.
     /// Return `Ok(None)` to defer creation until a later attempt, possibly with a different address.
     fn create_endpoint(&mut self, addr: SocketAddr, ctx: &mut Self::Context) -> io::Result<Option<Self::Endpoint>>;

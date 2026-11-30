@@ -74,7 +74,7 @@ mod cares;
 #[cfg(feature = "c-ares")]
 pub use cares::{CaresDnsQuery, CaresDnsResolver};
 
-const MAX_ADDRS_PER_QUERY: usize = 32;
+pub(crate) const MAX_ADDRS_PER_QUERY: usize = 32;
 const MAX_HOSTNAME_LEN_BEFORE_SPILL: usize = 64;
 
 /// A resolver capable of creating DNS queries.

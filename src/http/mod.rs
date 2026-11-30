@@ -25,7 +25,7 @@
 use crate::stream::ConnectionInfo;
 use crate::stream::buffer::{BufferedStream, IntoBufferedStream};
 use crate::stream::tcp::TcpStream;
-use crate::stream::tls::{IntoTlsStream, TlsConfigExt, TlsStream};
+use crate::stream::tls::{IntoTlsStream, TlsConfigExt, TlsConnector, TlsStream};
 use crate::util::NoBlock;
 
 use httparse::{EMPTY_HEADER, Response};
@@ -297,20 +297,41 @@ pub trait ConnectionPool<const CHUNK_SIZE: usize = DEFAULT_CHUNK_SIZE>: Sized {
 }
 
 /// A single-connection pool over TLS, reconnecting on demand.
+///
+/// Every connection the pool creates shares one [`TlsConnector`].
 pub struct SingleTlsConnectionPool {
     connection_info: ConnectionInfo,
+    tls: Option<TlsConnector>,
     conn: Option<HttpTlsConnection>,
     has_active_connection: bool,
 }
 
 impl SingleTlsConnectionPool {
-    /// Build a new TLS pool for the given connection info.
+    /// Build a new TLS pool for the given connection info. The pool does not verify server
+    /// certificates. Its connector is built when the first connection is created.
     pub fn new(connection_info: impl Into<ConnectionInfo>) -> SingleTlsConnectionPool {
         Self {
             connection_info: connection_info.into(),
+            tls: None,
             conn: None,
             has_active_connection: false,
         }
+    }
+
+    /// Use `connector` for this pool's connections, for example to share it with other pools or
+    /// endpoints.
+    pub fn with_tls_connector(self, connector: TlsConnector) -> SingleTlsConnectionPool {
+        Self {
+            tls: Some(connector),
+            ..self
+        }
+    }
+
+    fn tls_connector(&mut self) -> io::Result<&TlsConnector> {
+        if self.tls.is_none() {
+            self.tls = Some(TlsConnector::new(|tls_cfg| tls_cfg.with_no_cert_verification())?);
+        }
+        Ok(self.tls.as_ref().expect("connector was just built"))
     }
 }
 
@@ -333,11 +354,9 @@ impl ConnectionPool for SingleTlsConnectionPool {
             }
             (None, true) => Ok(None),
             (None, false) => {
-                let stream = self
-                    .connection_info
-                    .clone()
-                    .into_tcp_stream()?
-                    .into_tls_stream_with_config(|tls_cfg| tls_cfg.with_no_cert_verification())?
+                let tcp = self.connection_info.clone().into_tcp_stream()?;
+                let stream = tcp
+                    .into_tls_stream_with(self.tls_connector()?)?
                     .into_default_buffered_stream();
                 self.has_active_connection = true;
                 Ok(Some(Connection::new(stream)))
@@ -780,6 +799,23 @@ impl<S, const CHUNK_SIZE: usize> Connection<S, CHUNK_SIZE> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    #[cfg(feature = "openssl")]
+    fn tls_pool_builds_one_connector_and_reuses_it() {
+        use crate::stream::tls::TlsConnector;
+        use foreign_types::ForeignTypeRef;
+
+        let mut pool = SingleTlsConnectionPool::new(("127.0.0.1", 443));
+        let first = pool.tls_connector().unwrap().as_openssl().context().as_ptr();
+        let second = pool.tls_connector().unwrap().as_openssl().context().as_ptr();
+        assert_eq!(first, second);
+
+        let shared = TlsConnector::new(|_| {}).unwrap();
+        let context = shared.as_openssl().context().as_ptr();
+        let mut pool = SingleTlsConnectionPool::new(("127.0.0.1", 443)).with_tls_connector(shared);
+        assert_eq!(pool.tls_connector().unwrap().as_openssl().context().as_ptr(), context);
+    }
 
     struct WriteErrorStream;
 

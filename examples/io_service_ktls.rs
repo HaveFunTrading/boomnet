@@ -7,7 +7,7 @@ mod deps {
     pub use boomnet::stream::ktls::{IntoKtlsStream, KtlsStream};
     pub use boomnet::stream::mio::{IntoMioStream, MioStream};
     pub use boomnet::stream::tcp::TcpStream;
-    pub use boomnet::stream::tls::TlsConfigExt;
+    pub use boomnet::stream::tls::{TlsConfigExt, TlsConnector};
     pub use boomnet::stream::{ConnectionInfo, ConnectionInfoProvider};
     pub use boomnet::ws::{IntoWebsocket, Websocket, WebsocketFrame};
     pub use mio::event::Source;
@@ -22,6 +22,8 @@ use deps::*;
 #[cfg(feature = "ktls")]
 struct TradeEndpointFactory {
     connection_info: ConnectionInfo,
+    // Built once and shared by every connection this factory creates.
+    tls: TlsConnector,
 }
 
 #[cfg(feature = "ktls")]
@@ -29,6 +31,7 @@ impl TradeEndpointFactory {
     fn new() -> Self {
         Self {
             connection_info: ("fstream.binance.com", 443).into(),
+            tls: TlsConnector::new(|cfg| cfg.with_no_cert_verification()).unwrap(),
         }
     }
 }
@@ -87,7 +90,7 @@ impl EndpointFactory for TradeEndpointFactory {
     ) -> std::io::Result<Option<Self::Endpoint>> {
         let mut ws = TcpStream::try_from((&self.connection_info, addr))?
             .into_mio_stream()
-            .into_ktls_stream_with_config(|cfg| cfg.with_no_cert_verification())?
+            .into_ktls_stream_with(&self.tls)?
             .into_websocket("/ws");
 
         ws.send_text(true, Some(b"{\"method\":\"SUBSCRIBE\",\"params\":[\"btcusdt@trade\"],\"id\":1}"))?;

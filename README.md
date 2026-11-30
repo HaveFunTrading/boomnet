@@ -50,6 +50,21 @@ Different protocols can then be applied on top of a stream in order to create a 
 let ws: Websocket<RecordedStream<TlsStream<TcpStream>>> = stream.into_websocket("/ws");
 ```
 
+`into_tls_stream()` uses a process-wide default TLS context. For any other configuration, build a `TlsConnector` once
+and pass it to every connection. Building a context is expensive: with OpenSSL it creates an `SSL_CTX`, which costs
+hundreds of allocations and tens of microseconds. Each connection then only creates its own session.
+
+```rust
+// once, for example when creating an endpoint factory
+let tls = TlsConnector::new(|cfg| {
+    cfg.with_no_cert_verification();
+    cfg.with_retained_buffers();
+})?;
+
+// per connection
+let stream = TcpStream::try_from((host, port))?.into_tls_stream_with(&tls)?;
+```
+
 ### Selector
 `Selector` provides abstraction over OS specific mechanisms (like `epoll`) for efficiently monitoring socket readiness events.
 Though primarily utilised internally, selectors are crucial for the `IOService` functionality, currently offering both

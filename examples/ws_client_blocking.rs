@@ -1,5 +1,5 @@
 use boomnet::stream::BindAndConnect;
-use boomnet::stream::tls::{IntoTlsStream, TlsConfigExt};
+use boomnet::stream::tls::{IntoTlsStream, TlsConfigExt, TlsConnector};
 use boomnet::ws::{IntoWebsocket, WebsocketFrame};
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ fn main() -> anyhow::Result<()> {
         })?;
     let tcp_stream = boomnet::stream::tcp::TcpStream::new(tcp_stream, ("fstream.binance.com", 443).into());
     let mut ws = tcp_stream
-        .into_tls_stream_with_config(|cfg| cfg.with_no_cert_verification())?
+        .into_tls_stream_with(&TlsConnector::new(|cfg| cfg.with_no_cert_verification())?)?
         .into_websocket("/ws");
 
     ws.send_text(true, Some(b"{\"method\":\"SUBSCRIBE\",\"params\":[\"1000pepeusdt@depth@0ms\"],\"id\":1}"))?;

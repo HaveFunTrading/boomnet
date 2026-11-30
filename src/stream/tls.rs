@@ -12,13 +12,103 @@ use mio::{Interest, Registry, Token, event::Source};
 use openssl::ssl::{SslConnectorBuilder, SslVerifyMode};
 #[cfg(all(feature = "rustls", not(feature = "openssl")))]
 use rustls::ClientConfig;
+use smallstr::SmallString;
 use std::fmt::Debug;
 use std::io;
 use std::io::{Read, Write};
 #[cfg(target_family = "unix")]
 use std::os::fd::{AsRawFd, RawFd};
+use std::sync::OnceLock;
 
-/// Used to configure TLS backend.
+/// Longest server name kept on the stack while a stream is wrapped; longer names spill to the heap.
+const MAX_SERVER_NAME_LEN_BEFORE_SPILL: usize = 256;
+
+/// A TLS client context, built once and shared by every connection created from it.
+///
+/// Building a context is expensive. With OpenSSL it creates an `SSL_CTX`, which costs hundreds of
+/// allocations and tens of microseconds; with rustls it builds a `ClientConfig` and its root
+/// certificate store. Build a connector once, for example per endpoint factory, and pass it to
+/// [`IntoTlsStream::into_tls_stream_with`] for each connection. Each connection then only creates
+/// its own session state.
+///
+/// Cloning is cheap: OpenSSL increments the context's reference count and rustls clones an `Arc`.
+/// The connector is `Send + Sync`, so connections can be created from it on any thread.
+///
+/// ```no_run
+/// use boomnet::stream::ConnectionInfo;
+/// use boomnet::stream::tls::{IntoTlsStream, TlsConfigExt, TlsConnector};
+///
+/// let connector = TlsConnector::new(|cfg| cfg.with_no_cert_verification()).unwrap();
+/// let tls = ConnectionInfo::new("stream.binance.com", 9443)
+///     .into_tcp_stream()
+///     .unwrap()
+///     .into_tls_stream_with(&connector)
+///     .unwrap();
+/// ```
+#[derive(Clone)]
+pub struct TlsConnector {
+    #[cfg(feature = "openssl")]
+    inner: openssl::ssl::SslConnector,
+    #[cfg(all(feature = "rustls", not(feature = "openssl")))]
+    inner: std::sync::Arc<ClientConfig>,
+}
+
+impl Debug for TlsConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsConnector").finish_non_exhaustive()
+    }
+}
+
+impl TlsConnector {
+    /// Build a connector, using `configure` to adjust the backend's default client configuration.
+    ///
+    /// The configuration is applied once, here. With OpenSSL, `SSLKEYLOGFILE` is also read here.
+    pub fn new(configure: impl FnOnce(&mut TlsConfig)) -> io::Result<Self> {
+        #[cfg(feature = "openssl")]
+        return __openssl::build_connector(configure);
+        #[cfg(all(feature = "rustls", not(feature = "openssl")))]
+        return __rustls::build_connector(configure);
+    }
+
+    /// A process-wide connector with the backend's default configuration, including certificate
+    /// verification. It is built on first use.
+    pub fn shared_default() -> io::Result<&'static TlsConnector> {
+        static SHARED_DEFAULT: OnceLock<TlsConnector> = OnceLock::new();
+        if let Some(connector) = SHARED_DEFAULT.get() {
+            return Ok(connector);
+        }
+        let connector = Self::new(|_| {})?;
+        Ok(SHARED_DEFAULT.get_or_init(|| connector))
+    }
+
+    /// Get the shared OpenSSL context.
+    #[cfg(feature = "openssl")]
+    pub const fn as_openssl(&self) -> &openssl::ssl::SslConnector {
+        &self.inner
+    }
+
+    /// Get the shared rustls configuration.
+    #[cfg(all(feature = "rustls", not(feature = "openssl")))]
+    pub const fn as_rustls(&self) -> &std::sync::Arc<ClientConfig> {
+        &self.inner
+    }
+}
+
+#[cfg(feature = "openssl")]
+impl From<openssl::ssl::SslConnector> for TlsConnector {
+    fn from(inner: openssl::ssl::SslConnector) -> Self {
+        Self { inner }
+    }
+}
+
+#[cfg(all(feature = "rustls", not(feature = "openssl")))]
+impl From<std::sync::Arc<ClientConfig>> for TlsConnector {
+    fn from(inner: std::sync::Arc<ClientConfig>) -> Self {
+        Self { inner }
+    }
+}
+
+/// Used to configure TLS backend. Pass a closure that adjusts it to [`TlsConnector::new`].
 pub struct TlsConfig {
     #[cfg(all(feature = "rustls", not(feature = "openssl")))]
     rustls_config: ClientConfig,
@@ -165,8 +255,57 @@ impl TlsConfigExt for TlsConfig {
 
 #[cfg(all(test, feature = "openssl"))]
 mod openssl_tests {
-    use super::{TlsConfig, TlsConfigExt};
-    use openssl::ssl::{SslConnector, SslMethod, SslMode};
+    use super::{IntoTlsStream, TlsConfig, TlsConfigExt, TlsConnector, TlsStream};
+    use crate::stream::{ConnectionInfo, tcp};
+    use foreign_types::ForeignTypeRef;
+    use openssl::ssl::{NameType, SslConnector, SslMethod, SslMode, SslRef, SslVerifyMode};
+    use std::net::TcpListener;
+
+    /// A TLS stream whose handshake is in progress: the listener accepts but never answers.
+    fn pending_stream(listener: &TcpListener, connector: &TlsConnector) -> TlsStream<tcp::TcpStream> {
+        let port = listener.local_addr().unwrap().port();
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        tcp::TcpStream::new(stream, ConnectionInfo::new("localhost", port))
+            .into_tls_stream_with(connector)
+            .unwrap()
+    }
+
+    fn mode(ssl: &SslRef) -> SslMode {
+        // SAFETY: SSL_get_mode is SSL_ctrl(SSL_CTRL_MODE, 0, NULL), which only reads the session.
+        let bits = unsafe { openssl_sys::SSL_ctrl(ssl.as_ptr(), openssl_sys::SSL_CTRL_MODE, 0, std::ptr::null_mut()) };
+        SslMode::from_bits_retain(bits as _)
+    }
+
+    #[test]
+    fn streams_share_the_connector_context_and_its_settings() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let connector = TlsConnector::new(|cfg| {
+            cfg.with_no_cert_verification();
+            cfg.with_retained_buffers();
+        })
+        .unwrap();
+        let first = pending_stream(&listener, &connector);
+        let second = pending_stream(&listener, &connector.clone());
+
+        let context = connector.as_openssl().context().as_ptr();
+        for stream in [&first, &second] {
+            let ssl = stream.ssl().unwrap();
+            assert_eq!(ssl.ssl_context().as_ptr(), context);
+            assert_eq!(ssl.verify_mode(), SslVerifyMode::NONE);
+            assert!(!mode(ssl).contains(SslMode::RELEASE_BUFFERS));
+            assert_eq!(ssl.servername(NameType::HOST_NAME), Some("localhost"));
+        }
+        assert_ne!(first.ssl().unwrap().as_ptr(), second.ssl().unwrap().as_ptr());
+    }
+
+    #[test]
+    fn shared_default_is_built_once() {
+        let first = TlsConnector::shared_default().unwrap();
+        let second = TlsConnector::shared_default().unwrap();
+        assert!(std::ptr::eq(first, second));
+        assert_eq!(first.as_openssl().context().verify_mode(), SslVerifyMode::PEER);
+    }
 
     #[test]
     fn retained_buffers_disable_release_buffers_mode() {
@@ -183,10 +322,28 @@ mod openssl_tests {
     }
 }
 
+#[cfg(all(test, feature = "rustls", not(feature = "openssl")))]
+mod rustls_tests {
+    use super::{TlsConfigExt, TlsConnector};
+    use std::sync::Arc;
+
+    #[test]
+    fn clones_share_one_config() {
+        let connector = TlsConnector::new(|cfg| cfg.with_no_cert_verification()).unwrap();
+        assert!(Arc::ptr_eq(connector.as_rustls(), connector.clone().as_rustls()));
+    }
+
+    #[test]
+    fn shared_default_is_built_once() {
+        let first = TlsConnector::shared_default().unwrap();
+        assert!(std::ptr::eq(first, TlsConnector::shared_default().unwrap()));
+    }
+}
+
 #[cfg(all(feature = "rustls", not(feature = "openssl")))]
 mod __rustls {
     use crate::service::select::Selectable;
-    use crate::stream::tls::TlsConfig;
+    use crate::stream::tls::{TlsConfig, TlsConnector};
     use crate::stream::{ConnectionInfo, ConnectionInfoProvider, ReadHint};
     use crate::util::NoBlock;
     #[cfg(feature = "mio")]
@@ -273,43 +430,43 @@ mod __rustls {
         }
     }
 
-    impl<S: Read + Write> TlsStream<S> {
-        pub fn new_with_config<F>(stream: S, server_name: &str, builder: F) -> io::Result<TlsStream<S>>
-        where
-            F: FnOnce(&mut TlsConfig),
+    pub(super) fn build_connector(configure: impl FnOnce(&mut TlsConfig)) -> io::Result<TlsConnector> {
+        #[cfg(not(all(feature = "rustls-native-certs", feature = "webpki-roots")))]
+        let mut root_store = RootCertStore::empty();
+
+        #[cfg(all(feature = "rustls-native-certs", feature = "webpki-roots"))]
+        let root_store = RootCertStore::empty();
+
+        #[cfg(all(feature = "webpki-roots", not(feature = "rustls-native-certs")))]
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+        #[cfg(all(feature = "rustls-native-certs", not(feature = "webpki-roots")))]
         {
-            #[cfg(not(all(feature = "rustls-native-certs", feature = "webpki-roots")))]
-            let mut root_store = RootCertStore::empty();
-
-            #[cfg(all(feature = "rustls-native-certs", feature = "webpki-roots"))]
-            let root_store = RootCertStore::empty();
-
-            #[cfg(all(feature = "webpki-roots", not(feature = "rustls-native-certs")))]
-            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-            #[cfg(all(feature = "rustls-native-certs", not(feature = "webpki-roots")))]
-            {
-                for cert in rustls_native_certs::load_native_certs().expect("could not load platform certs") {
-                    root_store.add(cert).unwrap();
-                }
+            for cert in rustls_native_certs::load_native_certs()? {
+                root_store.add(cert).map_err(io::Error::other)?;
             }
+        }
 
-            let config = ClientConfig::builder()
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
+        let config = ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
 
-            let mut config = TlsConfig { rustls_config: config };
-            builder(&mut config);
+        let mut config = TlsConfig { rustls_config: config };
+        configure(&mut config);
+        Ok(TlsConnector::from(std::sync::Arc::new(config.rustls_config)))
+    }
 
-            let config = std::sync::Arc::new(config.rustls_config);
-            let server_name = server_name.to_owned().try_into().map_err(io::Error::other)?;
-            let tls = ClientConnection::new(config, server_name).map_err(io::Error::other)?;
-
+    impl<S: Read + Write> TlsStream<S> {
+        /// Start a TLS session over `stream` using the shared `connector`.
+        pub fn connect(stream: S, server_name: &str, connector: &TlsConnector) -> io::Result<TlsStream<S>> {
+            let server_name = ServerName::try_from(server_name).map_err(io::Error::other)?.to_owned();
+            let tls = ClientConnection::new(connector.as_rustls().clone(), server_name).map_err(io::Error::other)?;
             Ok(Self { inner: stream, tls })
         }
 
+        /// Start a TLS session using [`TlsConnector::shared_default`].
         pub fn new(stream: S, server_name: &str) -> io::Result<TlsStream<S>> {
-            Self::new_with_config(stream, server_name, |_| {})
+            Self::connect(stream, server_name, TlsConnector::shared_default()?)
         }
 
         fn complete_io(&mut self) -> io::Result<(usize, usize)> {
@@ -399,7 +556,7 @@ mod __rustls {
 #[cfg(feature = "openssl")]
 mod __openssl {
     use crate::service::select::Selectable;
-    use crate::stream::tls::TlsConfig;
+    use crate::stream::tls::{TlsConfig, TlsConnector};
     use crate::stream::{ConnectionInfo, ConnectionInfoProvider, ReadHint};
     #[cfg(feature = "mio")]
     use mio::{Interest, Registry, Token, event::Source};
@@ -617,22 +774,22 @@ mod __openssl {
         }
     }
 
+    pub(super) fn build_connector(configure: impl FnOnce(&mut TlsConfig)) -> io::Result<TlsConnector> {
+        let mut builder = SslConnector::builder(SslMethod::tls_client()).map_err(io::Error::other)?;
+        builder.setup_default_keylog_policy();
+        let mut tls_config = TlsConfig {
+            openssl_config: builder,
+        };
+        configure(&mut tls_config);
+        Ok(TlsConnector::from(tls_config.openssl_config.build()))
+    }
+
     impl<S: Read + Write + Debug> TlsStream<S> {
-        pub fn new_with_config<F>(stream: S, server_name: &str, configure: F) -> io::Result<TlsStream<S>>
-        where
-            F: FnOnce(&mut TlsConfig),
-        {
-            let mut builder = SslConnector::builder(SslMethod::tls_client()).map_err(io::Error::other)?;
-            builder.setup_default_keylog_policy();
-
-            let mut tls_config = TlsConfig {
-                openssl_config: builder,
-            };
-
-            configure(&mut tls_config);
-
-            let connector = tls_config.openssl_config.build();
-            match connector.connect(server_name, stream) {
+        /// Start a TLS session over `stream` using the shared `connector`. This creates the
+        /// connection's `SSL` object from the connector's context and sends the first handshake
+        /// flight if the stream accepts it.
+        pub fn connect(stream: S, server_name: &str, connector: &TlsConnector) -> io::Result<TlsStream<S>> {
+            match connector.as_openssl().connect(server_name, stream) {
                 Ok(stream) => {
                     let plaintext_pending = stream.ssl().pending() > 0;
                     Ok(Self {
@@ -648,8 +805,20 @@ mod __openssl {
             }
         }
 
+        /// Start a TLS session using [`TlsConnector::shared_default`].
         pub fn new(stream: S, server_name: &str) -> io::Result<TlsStream<S>> {
-            Self::new_with_config(stream, server_name, |_| {})
+            Self::connect(stream, server_name, TlsConnector::shared_default()?)
+        }
+    }
+
+    impl<S> TlsStream<S> {
+        /// The connection's OpenSSL session, available unless a handshake transition failed.
+        pub fn ssl(&self) -> Option<&SslRef> {
+            match &self.state {
+                State::Handshake(stream_and_buf) => stream_and_buf.as_ref().map(|(stream, _)| stream.ssl()),
+                State::Drain(stream_and_buf) => stream_and_buf.as_ref().map(|(stream, ..)| stream.ssl()),
+                State::Stream(stream) => Some(stream.ssl()),
+            }
         }
     }
 
@@ -661,8 +830,8 @@ mod __openssl {
 }
 
 /// Trait to convert underlying stream into [TlsStream].
-pub trait IntoTlsStream {
-    /// Convert underlying stream into [TlsStream] with default tls config.
+pub trait IntoTlsStream: Sized {
+    /// Convert underlying stream into [TlsStream] using [`TlsConnector::shared_default`].
     ///
     /// ## Examples
     /// ```no_run
@@ -671,50 +840,33 @@ pub trait IntoTlsStream {
     ///
     /// let tls = TcpStream::try_from(("127.0.0.1", 4222)).unwrap().into_tls_stream();
     /// ```
-    fn into_tls_stream(self) -> io::Result<TlsStream<Self>>
-    where
-        Self: Sized,
-    {
-        self.into_tls_stream_with_config(|_| {})
+    fn into_tls_stream(self) -> io::Result<TlsStream<Self>> {
+        self.into_tls_stream_with(TlsConnector::shared_default()?)
     }
 
-    /// Convert underlying stream into [TlsStream] and modify tls config. The type of`TlsConfig` used
-    /// will depend on whether `openssl` or `rustls` has been enabled.
+    /// Convert underlying stream into [TlsStream] using a shared [`TlsConnector`]. The server name
+    /// is the stream's host.
     ///
     /// ## Examples
     ///
-    /// Using `openssl` configure the TLS stream to disable server side certificate verification.
+    /// Build the connector once, without server certificate verification, and reuse it.
     /// ```no_run
-    /// #[cfg(feature = "openssl")]
-    /// {
-    ///     use openssl::ssl::SslVerifyMode;
-    ///     {
-    ///         use boomnet::stream::tcp::TcpStream;
-    ///         use boomnet::stream::tls::IntoTlsStream;
+    /// use boomnet::stream::tcp::TcpStream;
+    /// use boomnet::stream::tls::{IntoTlsStream, TlsConfigExt, TlsConnector};
     ///
-    ///         let tls = TcpStream::try_from(("127.0.0.1", 4222)).unwrap().into_tls_stream_with_config(|config| {
-    ///             config.as_openssl_mut().set_verify(SslVerifyMode::NONE);
-    ///         });
-    ///     }
-    /// }
+    /// let connector = TlsConnector::new(|config| config.with_no_cert_verification()).unwrap();
+    /// let tls = TcpStream::try_from(("127.0.0.1", 4222)).unwrap().into_tls_stream_with(&connector);
     /// ```
-    fn into_tls_stream_with_config<F>(self, builder: F) -> io::Result<TlsStream<Self>>
-    where
-        Self: Sized,
-        F: FnOnce(&mut TlsConfig);
+    fn into_tls_stream_with(self, connector: &TlsConnector) -> io::Result<TlsStream<Self>>;
 }
 
 impl<T> IntoTlsStream for T
 where
     T: Read + Write + Debug + ConnectionInfoProvider,
 {
-    fn into_tls_stream_with_config<F>(self, builder: F) -> io::Result<TlsStream<Self>>
-    where
-        Self: Sized,
-        F: FnOnce(&mut TlsConfig),
-    {
-        let server_name = self.connection_info().clone().host;
-        TlsStream::new_with_config(self, &server_name, builder)
+    fn into_tls_stream_with(self, connector: &TlsConnector) -> io::Result<TlsStream<Self>> {
+        let server_name = SmallString::<[u8; MAX_SERVER_NAME_LEN_BEFORE_SPILL]>::from(self.connection_info().host());
+        TlsStream::connect(self, &server_name, connector)
     }
 }
 

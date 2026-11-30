@@ -2,7 +2,7 @@ use boomnet::service::ActiveEndpoint;
 use boomnet::service::endpoint::{DisconnectReason, EndpointFactory};
 use boomnet::stream::mio::{IntoMioStream, MioStream};
 use boomnet::stream::tcp::TcpStream;
-use boomnet::stream::tls::{IntoTlsStream, TlsConfigExt, TlsStream};
+use boomnet::stream::tls::{IntoTlsStream, TlsConfigExt, TlsConnector, TlsStream};
 use boomnet::stream::{ConnectionInfo, ConnectionInfoProvider};
 use boomnet::ws::{IntoWebsocket, Websocket, WebsocketFrame};
 use log::{info, warn};
@@ -14,6 +14,8 @@ pub struct TradeEndpointFactory {
     instrument: &'static str,
     ws_endpoint: String,
     subscribe: bool,
+    // Built once and shared by every connection this factory creates.
+    tls: TlsConnector,
 }
 
 #[allow(dead_code)]
@@ -55,6 +57,7 @@ impl TradeEndpointFactory {
             instrument,
             ws_endpoint,
             subscribe,
+            tls: TlsConnector::new(|cfg| cfg.with_no_cert_verification()).unwrap(),
         }
     }
 
@@ -80,7 +83,7 @@ impl EndpointFactory for TradeEndpointFactory {
     fn create_endpoint(&mut self, addr: SocketAddr, _ctx: &mut Self::Context) -> io::Result<Option<Self::Endpoint>> {
         let mut ws = TcpStream::try_from((&self.connection_info, addr))?
             .into_mio_stream()
-            .into_tls_stream_with_config(|cfg| cfg.with_no_cert_verification())?
+            .into_tls_stream_with(&self.tls)?
             .into_websocket(&self.ws_endpoint);
 
         if self.subscribe {

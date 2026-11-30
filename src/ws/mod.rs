@@ -60,7 +60,7 @@ use crate::buffer::{BufferPoolRef, default_buffer_pool_ref};
 use crate::service::select::Selectable;
 use crate::stream::tcp::TcpStream;
 #[cfg(any(feature = "rustls", feature = "openssl"))]
-use crate::stream::tls::{IntoTlsStream, TlsReadyStream, TlsStream};
+use crate::stream::tls::{IntoTlsStream, TlsConnector, TlsReadyStream, TlsStream};
 use crate::stream::{BindAndConnect, ConnectionInfoProvider, ReadHint};
 use crate::util::NoBlock;
 use crate::ws::Error::{Closed, ReceivedCloseFrame};
@@ -441,10 +441,18 @@ where
 }
 
 #[cfg(any(feature = "rustls", feature = "openssl"))]
-pub trait IntoTlsWebsocket {
-    fn into_tls_websocket(self, endpoint: &str) -> io::Result<Websocket<TlsStream<Self>>>
-    where
-        Self: Sized;
+pub trait IntoTlsWebsocket: Sized {
+    /// Wrap in TLS using [`TlsConnector::shared_default`], then in a websocket.
+    fn into_tls_websocket(self, endpoint: &str) -> io::Result<Websocket<TlsStream<Self>>> {
+        self.into_tls_websocket_with(endpoint, TlsConnector::shared_default()?)
+    }
+
+    /// Wrap in TLS using a shared `connector`, then in a websocket.
+    fn into_tls_websocket_with(
+        self,
+        endpoint: &str,
+        connector: &TlsConnector,
+    ) -> io::Result<Websocket<TlsStream<Self>>>;
 }
 
 #[cfg(any(feature = "rustls", feature = "openssl"))]
@@ -452,11 +460,12 @@ impl<T> IntoTlsWebsocket for T
 where
     T: Read + Write + Debug + ConnectionInfoProvider,
 {
-    fn into_tls_websocket(self, endpoint: &str) -> io::Result<Websocket<TlsStream<Self>>>
-    where
-        Self: Sized,
-    {
-        Ok(self.into_tls_stream()?.into_websocket(endpoint))
+    fn into_tls_websocket_with(
+        self,
+        endpoint: &str,
+        connector: &TlsConnector,
+    ) -> io::Result<Websocket<TlsStream<Self>>> {
+        Ok(self.into_tls_stream_with(connector)?.into_websocket(endpoint))
     }
 }
 
@@ -494,7 +503,10 @@ where
 
         let tls_ready_stream = match url.scheme() {
             "ws" => Ok(TlsReadyStream::Plain(stream)),
-            "wss" => Ok(TlsReadyStream::Tls(TlsStream::new(stream, url.host_str().unwrap()).unwrap())),
+            "wss" => {
+                let host = url.host_str().ok_or_else(|| io::Error::other("url has no host"))?;
+                Ok(TlsReadyStream::Tls(TlsStream::new(stream, host)?))
+            }
             scheme => Err(io::Error::other(format!("unrecognised url scheme: {scheme}"))),
         }?;
 

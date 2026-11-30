@@ -3,12 +3,12 @@
 use crate::service::select::Selectable;
 use crate::stream::ktls::error::Error;
 use crate::stream::ktls::net::peer_addr;
-use crate::stream::tls::TlsConfig;
+use crate::stream::tls::TlsConnector;
 use crate::stream::{ConnectionInfo, ConnectionInfoProvider, ReadHint};
 use foreign_types::ForeignType;
 #[cfg(feature = "mio")]
 use mio::{Interest, Registry, Token, event::Source};
-use openssl::ssl::{ErrorCode, SslOptions};
+use openssl::ssl::ErrorCode;
 use smallstr::SmallString;
 use std::io;
 use std::io::{ErrorKind, Read, Write};
@@ -38,31 +38,23 @@ pub struct KtlsStream<S> {
 }
 
 impl<S> KtlsStream<S> {
-    /// Create KTLS from underlying stream using default [`TlsConfig`].
+    /// Create KTLS from underlying stream using [`TlsConnector::shared_default`].
     pub fn new(stream: S, server_name: impl AsRef<str>) -> io::Result<KtlsStream<S>>
     where
         S: AsRawFd,
     {
-        Self::new_with_config(stream, server_name, |_| ())
+        Self::connect(stream, server_name, TlsConnector::shared_default()?)
     }
 
-    /// Create KTLS from underlying stream. This method also requires an action used
-    /// further configure [`TlsConfig`].
-    pub fn new_with_config<F>(stream: S, server_name: impl AsRef<str>, configure: F) -> io::Result<KtlsStream<S>>
+    /// Create KTLS from underlying stream using a shared [`TlsConnector`]. Any connector works:
+    /// kernel TLS is enabled on this connection's session, not on the shared context.
+    pub fn connect(stream: S, server_name: impl AsRef<str>, connector: &TlsConnector) -> io::Result<KtlsStream<S>>
     where
         S: AsRawFd,
-        F: FnOnce(&mut TlsConfig),
     {
-        const SSL_OP_ENABLE_KTLS: SslOptions = SslOptions::from_bits_retain(ffi::SSL_OP_ENABLE_KTLS);
-
-        let mut builder = openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls_client())?;
-        builder.set_options(SSL_OP_ENABLE_KTLS);
-
-        let mut tls_config = builder.into();
-        configure(&mut tls_config);
-
-        let config = tls_config.into_openssl().build().configure()?;
-        let ssl = config.into_ssl(server_name.as_ref())?;
+        let ssl = connector.as_openssl().configure()?.into_ssl(server_name.as_ref())?;
+        // SAFETY: `ssl` is a live session that has not started its handshake.
+        unsafe { ffi::SSL_set_options(ssl.as_ptr(), ffi::SSL_OP_ENABLE_KTLS) };
 
         Ok(KtlsStream {
             stream,
@@ -288,36 +280,35 @@ pub trait IntoKtlsStream {
     where
         Self: Sized,
     {
-        self.into_ktls_stream_with_config(|_| ())
+        self.into_ktls_stream_with(TlsConnector::shared_default()?)
     }
 
-    /// Convert underlying stream into [`KtlsStream`] and use provided action to modify tls config.
+    /// Convert underlying stream into [`KtlsStream`] using a shared [`TlsConnector`].
     ///
     /// ## Examples
     /// ```no_run
     /// use boomnet::stream::tcp::TcpStream;
     /// use boomnet::stream::ktls::IntoKtlsStream;
-    /// use boomnet::stream::tls::TlsConfigExt;
+    /// use boomnet::stream::tls::{TlsConfigExt, TlsConnector};
     ///
-    /// let ktls = TcpStream::try_from(("127.0.0.1", 4222)).unwrap().into_ktls_stream_with_config(|cfg| cfg.with_no_cert_verification()).unwrap();
+    /// let connector = TlsConnector::new(|cfg| cfg.with_no_cert_verification()).unwrap();
+    /// let ktls = TcpStream::try_from(("127.0.0.1", 4222)).unwrap().into_ktls_stream_with(&connector).unwrap();
     /// ```
-    fn into_ktls_stream_with_config<F>(self, builder: F) -> io::Result<KtlsStream<Self>>
+    fn into_ktls_stream_with(self, connector: &TlsConnector) -> io::Result<KtlsStream<Self>>
     where
-        Self: Sized,
-        F: FnOnce(&mut TlsConfig);
+        Self: Sized;
 }
 
 impl<T> IntoKtlsStream for T
 where
     T: Read + Write + AsRawFd + ConnectionInfoProvider,
 {
-    fn into_ktls_stream_with_config<F>(self, builder: F) -> io::Result<KtlsStream<Self>>
+    fn into_ktls_stream_with(self, connector: &TlsConnector) -> io::Result<KtlsStream<Self>>
     where
         Self: Sized,
-        F: FnOnce(&mut TlsConfig),
     {
         let server_name = SmallString::<[u8; 1024]>::from(self.connection_info().host());
-        KtlsStream::new_with_config(self, server_name, builder)
+        KtlsStream::connect(self, server_name, connector)
     }
 }
 
@@ -436,6 +427,15 @@ mod ffi {
     use std::ffi::{c_int, c_long};
 
     pub const SSL_OP_ENABLE_KTLS: u64 = 0x00000008;
+
+    unsafe extern "C" {
+        /// Functions since OpenSSL 3.0; openssl-sys does not declare them.
+        pub fn SSL_set_options(ssl: *mut openssl_sys::SSL, options: u64) -> u64;
+        #[cfg(test)]
+        pub fn SSL_get_options(ssl: *const openssl_sys::SSL) -> u64;
+        #[cfg(test)]
+        pub fn SSL_CTX_get_options(ctx: *const openssl_sys::SSL_CTX) -> u64;
+    }
     pub const BIO_NO_CLOSE: c_int = 0x00;
     const BIO_CTRL_GET_KTLS_SEND: c_int = 73;
     const BIO_CTRL_GET_KTLS_RECV: c_int = 76;
@@ -488,5 +488,34 @@ mod net {
                 _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported address family")),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IntoKtlsStream, ffi};
+    use crate::stream::tls::{TlsConfigExt, TlsConnector};
+    use crate::stream::{ConnectionInfo, tcp};
+    use foreign_types::{ForeignType, ForeignTypeRef};
+    use std::net::TcpListener;
+
+    #[test]
+    fn kernel_tls_is_enabled_per_session_on_a_shared_connector() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connector = TlsConnector::new(|cfg| cfg.with_no_cert_verification()).unwrap();
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let ktls = tcp::TcpStream::new(stream, ConnectionInfo::new("localhost", port))
+            .into_ktls_stream_with(&connector)
+            .unwrap();
+
+        let context = connector.as_openssl().context();
+        assert_eq!(ktls.ssl.ssl_context().as_ptr(), context.as_ptr());
+        // SAFETY: both pointers come from live OpenSSL objects owned by this test.
+        let (session, shared) =
+            unsafe { (ffi::SSL_get_options(ktls.ssl.as_ptr()), ffi::SSL_CTX_get_options(context.as_ptr())) };
+        assert_ne!(session & ffi::SSL_OP_ENABLE_KTLS, 0);
+        assert_eq!(shared & ffi::SSL_OP_ENABLE_KTLS, 0);
     }
 }

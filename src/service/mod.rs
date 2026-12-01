@@ -340,21 +340,32 @@ impl<S: Selector, F, TS, D: DnsResolver> IOService<S, F, TS, D> {
     }
 
     /// Iterate over active registrations as `(handle, endpoint, factory)`.
+    ///
+    /// Like [`Self::dispatch`], this skips endpoints queued for disconnect, e.g. after an I/O
+    /// error: they are gone as far as the application is concerned.
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = (Handle, &S::Target, &F)> {
         self.registrations.values().filter_map(|registration| {
-            let active = registration.active()?;
+            let active = registration
+                .active()
+                .filter(|active| active.pending_disconnect.is_none())?;
             Some((registration.handle, &active.endpoint, &registration.factory))
         })
     }
 
     /// Iterate mutably over active registrations as `(handle, endpoint, factory)`.
+    ///
+    /// Like [`Self::dispatch`], this skips endpoints queued for disconnect, e.g. after an I/O
+    /// error: they are gone as far as the application is concerned.
     #[inline]
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (Handle, &mut S::Target, &mut F)> {
         self.registrations.values_mut().filter_map(|registration| {
             let EndpointState::Active(active) = &mut registration.state else {
                 return None;
             };
+            if active.pending_disconnect.is_some() {
+                return None;
+            }
             Some((registration.handle, &mut active.endpoint, &mut registration.factory))
         })
     }
@@ -1681,6 +1692,31 @@ mod tests {
             other => panic!("unexpected error: {other}"),
         }
         assert_eq!(service.iter().count(), 0);
+    }
+
+    #[test]
+    fn iteration_skips_an_endpoint_queued_for_disconnect() {
+        let now = Rc::new(Cell::new(1));
+        let mut service = service(ManualTime(now.clone()));
+        let failing = service.register(TestEndpointFactory::new(1)).unwrap();
+        let healthy = service.register(TestEndpointFactory::new(2)).unwrap();
+        connect_next(&mut service, &now, 1);
+        connect_next(&mut service, &now, 1_000_000_002);
+
+        for event in service.poll(&mut ()).unwrap() {
+            if let IOServiceEvent::Active(active) = event
+                && active.handle() == failing
+            {
+                assert!(active.try_with::<()>(|_| Err(io::Error::other("failed"))).is_none());
+            }
+        }
+
+        assert_eq!(service.iter().map(|(handle, _, _)| handle).collect::<Vec<_>>(), [healthy]);
+        assert_eq!(service.iter_mut().map(|(handle, _, _)| handle).collect::<Vec<_>>(), [healthy]);
+        assert!(matches!(
+            service.poll(&mut ()).unwrap().next(),
+            Some(IOServiceEvent::Disconnected { handle, .. }) if handle == failing
+        ));
     }
 
     #[test]

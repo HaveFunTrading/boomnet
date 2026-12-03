@@ -66,7 +66,7 @@ use std::fmt::{Display, Formatter};
 use std::io::ErrorKind;
 use std::marker::PhantomData;
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::mpsc::TryRecvError;
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
 use std::{io, thread};
 
@@ -77,6 +77,8 @@ pub use cares::{CaresDnsQuery, CaresDnsResolver};
 
 pub(crate) const MAX_ADDRS_PER_QUERY: usize = 32;
 const MAX_HOSTNAME_LEN_BEFORE_SPILL: usize = 64;
+/// Queries an [`AsyncDnsResolver`] can have in flight before it allocates for another.
+const ASYNC_QUERY_SLOTS: usize = 32;
 
 type Addrs = SmallVec<[SocketAddr; MAX_ADDRS_PER_QUERY]>;
 
@@ -258,8 +260,14 @@ impl AffinityConfig for AffinityCpuIndex {
 /// one it inherits the CPU affinity of the thread creating the resolver. Queries are
 /// non-blocking: call `poll()` until results are available. It keeps
 /// IPv4 addresses only, in the order the system resolver returned them.
+///
+/// Starting, polling and dropping a query allocate nothing on the calling thread: requests go
+/// over a bounded channel and answers come back in slots allocated with the resolver and reused.
+/// Only with more than 32 queries in flight does a new one allocate its own slot.
 pub struct AsyncDnsResolver {
     requests: std::sync::mpsc::SyncSender<DnsRequest>,
+    /// Free while the resolver alone holds them: no query polls them and no lookup answers in them.
+    slots: Box<[Arc<Slot>]>,
     _handle: JoinHandle<()>,
 }
 
@@ -278,8 +286,21 @@ impl AsyncDnsResolver {
         let handle = DnsWorker::start_on_thread(rx, core_id)?;
         Ok(AsyncDnsResolver {
             requests: tx,
+            slots: (0..ASYNC_QUERY_SLOTS).map(|_| Arc::new(Slot::default())).collect(),
             _handle: handle,
         })
+    }
+
+    /// A slot no query or lookup holds, emptied of any answer to an abandoned query.
+    fn free_slot(&self) -> Arc<Slot> {
+        let slot = self
+            .slots
+            .iter()
+            .find(|slot| Arc::strong_count(slot) == 1)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(Slot::default()));
+        slot.lock().take();
+        slot
     }
 }
 
@@ -287,14 +308,54 @@ impl DnsResolver for AsyncDnsResolver {
     type Query = AsyncDnsQuery;
 
     fn new_query(&self, host: impl AsRef<str>, port: u16) -> io::Result<Self::Query> {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let slot = self.free_slot();
         let request = DnsRequest {
-            response_channel: tx,
+            answer: Answer(Some(slot.clone())),
             host: host.as_ref().into(),
             port,
         };
         self.requests.try_send(request).map_err(io::Error::other)?;
-        Ok(AsyncDnsQuery::new(host, port, rx))
+        Ok(AsyncDnsQuery::new(host, port, slot))
+    }
+}
+
+/// Where the worker leaves one query's outcome.
+#[derive(Default)]
+struct Slot(Mutex<Option<io::Result<Addrs>>>);
+
+impl Slot {
+    /// Only ever held briefly, so a poisoned lock still holds a consistent outcome.
+    fn lock(&self) -> MutexGuard<'_, Option<io::Result<Addrs>>> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The outcome, once the worker has left it; `None` also while the worker is leaving it.
+    fn try_take(&self) -> Option<io::Result<Addrs>> {
+        match self.0.try_lock() {
+            Ok(mut outcome) => outcome.take(),
+            Err(TryLockError::WouldBlock) => None,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().take(),
+        }
+    }
+}
+
+/// The worker's hold on a query's slot. Dropped unanswered, when the worker stops or the request
+/// was never sent, it leaves an error so the query does not wait forever.
+struct Answer(Option<Arc<Slot>>);
+
+impl Answer {
+    fn send(mut self, outcome: io::Result<Addrs>) {
+        if let Some(slot) = self.0.take() {
+            *slot.lock() = Some(outcome);
+        }
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0.take() {
+            *slot.lock() = Some(Err(io::Error::other("dns worker stopped without a result")));
+        }
     }
 }
 
@@ -304,16 +365,16 @@ impl DnsResolver for AsyncDnsResolver {
 pub struct AsyncDnsQuery {
     host: SmallString<[u8; MAX_HOSTNAME_LEN_BEFORE_SPILL]>,
     port: u16,
-    response: std::sync::mpsc::Receiver<io::Result<Addrs>>,
+    slot: Arc<Slot>,
     outcome: Option<io::Result<Addrs>>,
 }
 
 impl AsyncDnsQuery {
-    fn new(host: impl AsRef<str>, port: u16, response: std::sync::mpsc::Receiver<io::Result<Addrs>>) -> Self {
+    fn new(host: impl AsRef<str>, port: u16, slot: Arc<Slot>) -> Self {
         Self {
             host: host.as_ref().into(),
             port,
-            response,
+            slot,
             outcome: None,
         }
     }
@@ -330,10 +391,8 @@ impl DnsQuery for AsyncDnsQuery {
         if let Some(outcome) = &self.outcome {
             return replay(outcome);
         }
-        let outcome = match self.response.try_recv() {
-            Ok(outcome) => outcome,
-            Err(TryRecvError::Empty) => return Err(ErrorKind::WouldBlock.into()),
-            Err(TryRecvError::Disconnected) => Err(io::Error::other("dns worker stopped without a result")),
+        let Some(outcome) = self.slot.try_take() else {
+            return Err(ErrorKind::WouldBlock.into());
         };
         replay(self.outcome.insert(outcome))
     }
@@ -352,18 +411,18 @@ impl DnsWorker {
                 core_affinity::set_for_current(core_id);
                 info!("successfully pinned current thread to core {}", core_id.id);
             }
-            // Runs until the resolver, and with it the request sender, is dropped.
+            // Runs until the resolver, and with it the request sender, is dropped. The query may
+            // have been dropped while the lookup ran; its slot is emptied when next used.
             for request in requests {
                 let outcome = lookup_ipv4(&request.host, request.port);
-                // The query may have been dropped while the lookup ran.
-                let _ = request.response_channel.try_send(outcome);
+                request.answer.send(outcome);
             }
         })
     }
 }
 
 struct DnsRequest {
-    response_channel: std::sync::mpsc::SyncSender<io::Result<Addrs>>,
+    answer: Answer,
     host: SmallString<[u8; MAX_HOSTNAME_LEN_BEFORE_SPILL]>,
     port: u16,
 }
@@ -423,6 +482,32 @@ mod tests {
         drop(resolver.new_query("127.0.0.2", 443).unwrap());
         let mut query = resolver.new_query("127.0.0.1", 443).unwrap();
         assert_eq!(wait(&mut query).unwrap(), ["127.0.0.1:443".parse().unwrap()]);
+    }
+
+    #[test]
+    fn async_slots_are_reused_without_stale_answers() {
+        let resolver = AsyncDnsResolver::new().unwrap();
+        // abandon queries in every slot, some answered after they were dropped
+        for last in 0..80u8 {
+            drop(resolver.new_query(format!("127.0.1.{last}"), 443).unwrap());
+        }
+        for last in 0..80u8 {
+            let mut query = resolver.new_query(format!("127.0.2.{last}"), 443).unwrap();
+            let expected: SocketAddr = format!("127.0.2.{last}:443").parse().unwrap();
+            assert_eq!(wait(&mut query).unwrap(), [expected]);
+        }
+    }
+
+    #[test]
+    fn async_queries_beyond_the_slots_still_resolve() {
+        let resolver = AsyncDnsResolver::new().unwrap();
+        let mut queries: Vec<_> = (0..(super::ASYNC_QUERY_SLOTS + 8) as u8)
+            .map(|last| (last, resolver.new_query(format!("127.0.3.{last}"), 443).unwrap()))
+            .collect();
+        for (last, query) in &mut queries {
+            let expected: SocketAddr = format!("127.0.3.{last}:443").parse().unwrap();
+            assert_eq!(wait(query).unwrap(), [expected]);
+        }
     }
 
     #[test]

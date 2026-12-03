@@ -268,7 +268,13 @@ impl<S: Selector, F, TS, D: DnsResolver> IOService<S, F, TS, D> {
         }
     }
 
-    /// Specify custom [`TimeSource`] instead of the default system time source.
+    /// The resolver the service looks hosts up with as it creates endpoints. The application can
+    /// start its own lookups with it.The queries it starts are its own to poll.
+    pub const fn dns_resolver(&self) -> &D {
+        &self.dns_resolver
+    }
+
+    /// Specify a custom [`DnsResolver`] instead of the one the service was created with.
     pub fn with_dns_resolver<DR: DnsResolver>(self, dns_resolver: DR) -> IOService<S, F, TS, DR> {
         IOService {
             time_source: self.time_source,
@@ -1692,6 +1698,14 @@ mod tests {
             other => panic!("unexpected error: {other}"),
         }
         assert_eq!(service.iter().count(), 0);
+    }
+
+    #[test]
+    fn should_look_hosts_up_for_the_application_with_its_resolver() {
+        let service = service(ManualTime(Rc::new(Cell::new(1))));
+        let mut query = service.dns_resolver().new_query("example.com", 443).unwrap();
+        let addrs: Vec<SocketAddr> = query.poll().unwrap().into_iter().collect();
+        assert_eq!(addrs, [SocketAddr::from(([127, 0, 0, 1], 1234))]);
     }
 
     #[test]

@@ -258,12 +258,8 @@ fn select_address(&mut self, addrs: &[SocketAddr], ctx: &mut Self::Context) -> O
 }
 ```
 
-A factory that wraps others, such as an enum of factories, must forward `select_address` as well as
-`create_endpoint`. See [the polymorphic example](examples/polymorphic_endpoints.rs).
-
 A failed or timed-out lookup does not fail `poll`. The service logs a warning, starts a new query and retries after the
-endpoint creation throttle. `CaresDnsResolver` (feature `c-ares`) resolves on the polling thread without blocking. It
-asks for IPv4 addresses only and keeps the order the DNS server returned.
+endpoint creation throttle.
 
 ### Automatic disconnection
 

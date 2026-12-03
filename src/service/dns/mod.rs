@@ -15,7 +15,8 @@
 //! }
 //! ```
 //!
-//! Asynchronous resolver. Will perform resolution on a background thread.
+//! Asynchronous resolver. Will perform resolution on a background thread, keeping IPv4 addresses
+//! only.
 //!```no_run
 //! use std::io::{self, ErrorKind};
 //! use boomnet::service::dns::{DnsQuery, DnsResolver, AsyncDnsResolver};
@@ -89,6 +90,20 @@ fn replay(outcome: &io::Result<Addrs>) -> io::Result<Addrs> {
 
 fn lookup(host: &str, port: u16) -> io::Result<Addrs> {
     Ok((host, port).to_socket_addrs()?.take(MAX_ADDRS_PER_QUERY).collect())
+}
+
+/// Look `host` up keeping only its IPv4 addresses, in the order the system resolver returned them.
+/// A host with addresses but none of them IPv4 fails with [`ErrorKind::NotFound`].
+fn lookup_ipv4(host: &str, port: u16) -> io::Result<Addrs> {
+    let addrs: Addrs = (host, port)
+        .to_socket_addrs()?
+        .filter(SocketAddr::is_ipv4)
+        .take(MAX_ADDRS_PER_QUERY)
+        .collect();
+    if addrs.is_empty() {
+        return Err(io::Error::new(ErrorKind::NotFound, format!("{host} has no IPv4 address")));
+    }
+    Ok(addrs)
 }
 
 /// A resolver capable of creating DNS queries.
@@ -239,8 +254,10 @@ impl AffinityConfig for AffinityCpuIndex {
 
 /// Async DNS resolver with an internal worker thread.
 ///
-/// The worker optionally pins to a chosen CPU core (see [`AsyncDnsResolverConfig`]).
-/// Queries are non-blocking: call `poll()` until results are available.
+/// The worker optionally pins to a chosen CPU core (see [`AsyncDnsResolverConfig`]); without
+/// one it inherits the CPU affinity of the thread creating the resolver. Queries are
+/// non-blocking: call `poll()` until results are available. It keeps
+/// IPv4 addresses only, in the order the system resolver returned them.
 pub struct AsyncDnsResolver {
     requests: std::sync::mpsc::SyncSender<DnsRequest>,
     _handle: JoinHandle<()>,
@@ -337,7 +354,7 @@ impl DnsWorker {
             }
             // Runs until the resolver, and with it the request sender, is dropped.
             for request in requests {
-                let outcome = lookup(&request.host, request.port);
+                let outcome = lookup_ipv4(&request.host, request.port);
                 // The query may have been dropped while the lookup ran.
                 let _ = request.response_channel.try_send(outcome);
             }
@@ -382,6 +399,18 @@ mod tests {
         let first = wait(&mut query).unwrap_err();
         let second = wait(&mut query).unwrap_err();
         assert_eq!((first.kind(), first.to_string()), (second.kind(), second.to_string()));
+    }
+
+    #[test]
+    fn async_resolves_ipv4_only() {
+        let resolver = AsyncDnsResolver::new().unwrap();
+        let mut query = resolver.new_query("localhost", 443).unwrap();
+        let addrs = wait(&mut query).unwrap();
+        assert!(!addrs.is_empty());
+        assert!(addrs.iter().all(|addr| addr.is_ipv4() && addr.port() == 443), "{addrs:?}");
+
+        let mut query = resolver.new_query("::1", 443).unwrap();
+        assert_eq!(wait(&mut query).unwrap_err().kind(), ErrorKind::NotFound);
     }
 
     #[test]

@@ -348,18 +348,23 @@ impl ConnectionPool for SingleTlsConnectionPool {
                 // we can at most have one active connection
                 unreachable!()
             }
-            (Some(stream), false) => {
-                self.has_active_connection = true;
-                Ok(Some(stream))
-            }
             (None, true) => Ok(None),
-            (None, false) => {
-                let tcp = self.connection_info.clone().into_tcp_stream()?;
-                let stream = tcp
-                    .into_tls_stream_with(self.tls_connector()?)?
-                    .into_default_buffered_stream();
+            (parked, false) => {
+                // The server may have closed the parked connection while it sat idle, for example
+                // when its keep-alive timeout expired. A request written into it would only fail
+                // at the first read, so check it first and connect again if it is gone.
+                let conn = match parked.and_then(|mut conn| conn.is_idle_alive().then_some(conn)) {
+                    Some(conn) => conn,
+                    None => {
+                        let tcp = self.connection_info.clone().into_tcp_stream()?;
+                        let stream = tcp
+                            .into_tls_stream_with(self.tls_connector()?)?
+                            .into_default_buffered_stream();
+                        Connection::new(stream)
+                    }
+                };
                 self.has_active_connection = true;
-                Ok(Some(Connection::new(stream)))
+                Ok(Some(conn))
             }
         }
     }
@@ -725,6 +730,24 @@ pub struct Connection<S, const CHUNK_SIZE: usize = DEFAULT_CHUNK_SIZE> {
 }
 
 impl<S: Read + Write, const CHUNK_SIZE: usize> Connection<S, CHUNK_SIZE> {
+    /// Check, without blocking, whether an idle connection can carry another request.
+    ///
+    /// Call it only on a connection with no request in flight, such as one a pool is about to hand
+    /// out again. It reads once: a read that would block means the connection is still open. End
+    /// of stream, an error, or any bytes (nothing is owed on an idle connection) mean it is not, and
+    /// the connection is marked as disconnected.
+    pub fn is_idle_alive(&mut self) -> bool {
+        if self.disconnected {
+            return false;
+        }
+        let mut chunk = [0u8; CHUNK_SIZE];
+        let alive = matches!(self.stream.read(&mut chunk).no_block(), Ok(0));
+        if !alive {
+            self.disconnected = true;
+        }
+        alive
+    }
+
     #[inline]
     fn poll(&mut self) -> io::Result<()> {
         if self.disconnected {
@@ -1077,5 +1100,53 @@ mod tests {
         let error = chunked_body_len(&Finder::new(b"\r\n"), b"4\r\nWikipX").unwrap_err();
 
         assert_eq!(ErrorKind::InvalidData, error.kind());
+    }
+
+    fn idle_connection_pair() -> (Connection<std::net::TcpStream>, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_nonblocking(true).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (Connection::new(client), server)
+    }
+
+    /// Probe until the connection reports dead, allowing time for the peer's packets to arrive.
+    fn becomes_dead(conn: &mut Connection<std::net::TcpStream>) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if !conn.is_idle_alive() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        false
+    }
+
+    #[test]
+    fn idle_connection_is_alive_while_peer_keeps_it_open() {
+        let (mut conn, _server) = idle_connection_pair();
+
+        assert!(conn.is_idle_alive());
+        assert!(conn.is_idle_alive());
+        assert!(!conn.is_disconnected());
+    }
+
+    #[test]
+    fn idle_connection_is_dead_after_peer_closes_it() {
+        let (mut conn, server) = idle_connection_pair();
+        drop(server);
+
+        assert!(becomes_dead(&mut conn));
+        assert!(conn.is_disconnected());
+        assert!(!conn.is_idle_alive());
+    }
+
+    #[test]
+    fn idle_connection_is_dead_after_unsolicited_bytes() {
+        let (mut conn, mut server) = idle_connection_pair();
+        server.write_all(b"HTTP/1.1 408 Request Timeout\r\n\r\n").unwrap();
+
+        assert!(becomes_dead(&mut conn));
+        assert!(conn.is_disconnected());
     }
 }

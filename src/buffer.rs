@@ -21,9 +21,9 @@ pub struct ReadBuffer<const CHUNK_SIZE: usize, const INITIAL_CAPACITY: usize = D
 
 /// Reading mode that controls [ReadBuffer::read_from] data limit.
 trait ReadMode {
-    fn read_buffer(buffer: &mut [u8], offset: usize, chunk_size: usize, available: usize) -> &'static mut [u8];
+    fn read_buffer(buffer: &mut [u8], offset: usize, chunk_size: usize, available: usize) -> &mut [u8];
 
-    fn map_buffer(buffer: &mut [u8], offset: usize, len: usize) -> &'static mut [u8] {
+    fn map_buffer(buffer: &mut [u8], offset: usize, len: usize) -> &mut [u8] {
         unsafe { &mut *ptr::slice_from_raw_parts_mut(buffer.as_mut_ptr().add(offset), len) }
     }
 }
@@ -35,13 +35,13 @@ struct ReadChunk;
 struct ReadAll;
 
 impl ReadMode for ReadChunk {
-    fn read_buffer(buffer: &mut [u8], offset: usize, chunk_size: usize, _available: usize) -> &'static mut [u8] {
+    fn read_buffer(buffer: &mut [u8], offset: usize, chunk_size: usize, _available: usize) -> &mut [u8] {
         Self::map_buffer(buffer, offset, chunk_size)
     }
 }
 
 impl ReadMode for ReadAll {
-    fn read_buffer(buffer: &mut [u8], offset: usize, _chunk_size: usize, available: usize) -> &'static mut [u8] {
+    fn read_buffer(buffer: &mut [u8], offset: usize, _chunk_size: usize, available: usize) -> &mut [u8] {
         Self::map_buffer(buffer, offset, available)
     }
 }
@@ -153,16 +153,25 @@ impl<const CHUNK_SIZE: usize, const INITIAL_CAPACITY: usize> ReadBuffer<CHUNK_SI
         Ok(())
     }
 
+    /// Consumes the next `len` bytes and returns them, or `None` if fewer than `len` bytes are
+    /// available. The returned slice borrows the buffer, so it cannot outlive the next read
+    /// (which may compact or reallocate the underlying storage).
     #[inline]
-    pub const fn consume_next(&mut self, len: usize) -> Option<&'static [u8]> {
+    pub const fn consume_next(&mut self, len: usize) -> Option<&[u8]> {
         match self.available() >= len {
             true => Some(unsafe { self.consume_next_unchecked(len) }),
             false => None,
         }
     }
 
+    /// Consumes the next `len` bytes and returns them without bounds checking. The lifetime `'a`
+    /// of the returned slice is chosen by the caller and is **not** tied to the buffer.
+    ///
     /// # Safety
-    /// This function should only be called after `available` bytes are known.
+    /// - At least `len` bytes must be [`available`](Self::available).
+    /// - The returned slice must not be used after the next call to [`read_from`](Self::read_from)
+    ///   or [`read_all_from`](Self::read_all_from) (which may compact or reallocate the storage),
+    ///   nor after the buffer is dropped or converted with [`into_vec`](Self::into_vec).
     /// ```no_run
     /// use boomnet::buffer::ReadBuffer;
     ///
@@ -173,7 +182,7 @@ impl<const CHUNK_SIZE: usize, const INITIAL_CAPACITY: usize> ReadBuffer<CHUNK_SI
     ///     }
     /// }
     #[inline]
-    pub const unsafe fn consume_next_unchecked(&mut self, len: usize) -> &'static [u8] {
+    pub const unsafe fn consume_next_unchecked<'a>(&mut self, len: usize) -> &'a [u8] {
         unsafe {
             let consumed_view = &*ptr::slice_from_raw_parts(self.inner.as_ptr().add(self.head), len);
             self.head += len;

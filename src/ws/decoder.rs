@@ -48,8 +48,15 @@ impl Decoder {
         Ok(())
     }
 
+    /// Decodes the next frame from the already-read bytes, without touching the stream.
+    ///
+    /// # Safety
+    /// The returned frame borrows the read buffer for a caller-chosen lifetime `'a`. The caller
+    /// must ensure the frame is not used after the next call to [`Decoder::read`] or after the
+    /// decoder is dropped, as either may compact, reallocate or recycle the buffer. Decoding further
+    /// frames is fine: it only advances the read position and never moves already-read bytes.
     #[inline]
-    pub fn decode_next(&mut self) -> Result<Option<WebsocketFrame>, Error> {
+    pub unsafe fn decode_next<'a>(&mut self) -> Result<Option<WebsocketFrame<'a>>, Error> {
         loop {
             let available = self.buffer.available();
             match self.decode_state {
@@ -120,7 +127,7 @@ impl Decoder {
                 DecodeState::ReadingPayload => {
                     let payload_length = self.payload_length;
                     if available >= payload_length {
-                        // SAFETY: available >= payload_length
+                        // SAFETY: available >= payload_length; lifetime contract upheld by the caller
                         let payload = unsafe { self.buffer.consume_next_unchecked(payload_length) };
                         let frame = match self.op_code {
                             protocol::op::TEXT_FRAME => WebsocketFrame::Text(self.fin, payload),

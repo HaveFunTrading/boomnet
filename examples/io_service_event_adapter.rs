@@ -20,7 +20,7 @@ mod common;
 type TradeEndpoint = Websocket<TlsStream<MioStream>>;
 type Frames<'a> = Map<
     BatchIter<'a, TlsStream<MioStream>>,
-    fn(Result<WebsocketFrame, boomnet::ws::Error>) -> io::Result<WebsocketFrame>,
+    fn(Result<WebsocketFrame<'a>, boomnet::ws::Error>) -> io::Result<WebsocketFrame<'a>>,
 >;
 type ActiveFrames<'a> = ActiveOutput<'a, Frames<'a>>;
 
@@ -29,8 +29,8 @@ struct ExchangeEvents<'a> {
     active_frames: Option<ActiveFrames<'a>>,
 }
 
-enum ExchangeEvent {
-    Text { final_fragment: bool, body: &'static [u8] },
+enum ExchangeEvent<'a> {
+    Text { final_fragment: bool, body: &'a [u8] },
 }
 
 impl<'a> ExchangeEvents<'a> {
@@ -42,8 +42,8 @@ impl<'a> ExchangeEvents<'a> {
     }
 }
 
-impl Iterator for ExchangeEvents<'_> {
-    type Item = ExchangeEvent;
+impl<'a> Iterator for ExchangeEvents<'a> {
+    type Item = ExchangeEvent<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
@@ -79,7 +79,7 @@ fn read_frames(ws: &mut TradeEndpoint) -> io::Result<Frames<'_>> {
         .map_err(io::Error::from)
 }
 
-fn frame_to_io(frame: Result<WebsocketFrame, boomnet::ws::Error>) -> io::Result<WebsocketFrame> {
+fn frame_to_io(frame: Result<WebsocketFrame<'_>, boomnet::ws::Error>) -> io::Result<WebsocketFrame<'_>> {
     frame.map_err(io::Error::from)
 }
 

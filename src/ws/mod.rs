@@ -40,7 +40,7 @@
 //! }
 //! ```
 //!
-//! Receive messages at most one at a tine. If possible, use batch mode instead.
+//! Receive messages at most one at a time. If possible, use batch mode instead.
 //!```no_run
 //! use std::io::{Read, Write};
 //! use boomnet::stream::ReadHint;
@@ -86,18 +86,31 @@ mod handshake;
 mod protocol;
 pub mod util;
 
-/// Supported web socket frame variants.
-pub enum WebsocketFrame {
+/// Supported websocket frame variants.
+///
+/// Payloads borrow directly from the websocket's read buffer (zero-copy), so a frame is only valid
+/// until the next network read. The lifetime `'a` enforces this: while a frame is alive the
+/// websocket stays borrowed and cannot read again. Copy the payload out if it needs to outlive the
+/// current batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebsocketFrame<'a> {
     /// Server has sent ping frame that will generate automatic pong response. This frame is not
     /// exposed to the user.
-    Ping(&'static [u8]),
-    Pong(&'static [u8]),
-    Text(bool, &'static [u8]),
-    Binary(bool, &'static [u8]),
-    Continuation(bool, &'static [u8]),
+    Ping(&'a [u8]),
+    /// Server has responded to a ping (see [`Websocket::send_ping`]) or sent an unsolicited pong.
+    Pong(&'a [u8]),
+    /// Text message, or the first fragment of a fragmented one. The `bool` is the `FIN` flag and is
+    /// `false` when more fragments follow as [`WebsocketFrame::Continuation`].
+    Text(bool, &'a [u8]),
+    /// Binary message, or the first fragment of a fragmented one. The `bool` is the `FIN` flag and is
+    /// `false` when more fragments follow as [`WebsocketFrame::Continuation`].
+    Binary(bool, &'a [u8]),
+    /// Subsequent fragment of a fragmented text or binary message. The `bool` is the `FIN` flag and is
+    /// `true` for the last fragment.
+    Continuation(bool, &'a [u8]),
     /// Server has sent close frame. The websocket will be closed as a result. This frame is not
     /// exposed to the user.
-    Close(&'static [u8]),
+    Close(&'a [u8]),
 }
 
 /// Websocket client that owns underlying stream.
@@ -125,9 +138,10 @@ impl<S> Websocket<S> {
         }
     }
 
-    /// Crate a new websocket by wrapping a stream that has already performed handshake. It is the
-    /// user's responsibility to make sure the handshake has been completed. Otherwise, can result
-    /// in undefined behaviour.
+    /// Create a new websocket by wrapping a stream that has already performed the handshake. It is
+    /// the user's responsibility to make sure the handshake has been completed. Otherwise, the
+    /// server's HTTP response will be decoded as websocket frames, resulting in protocol errors or
+    /// garbage frames.
     pub fn new_with_handshake_complete(stream: S) -> Websocket<S> {
         Self {
             stream,
@@ -136,8 +150,9 @@ impl<S> Websocket<S> {
         }
     }
 
-    /// Checks if the websocket is closed. This can be result of an IO error or the other side
-    /// sending `WebsocketFrame::Closed`.
+    /// Checks if the websocket is closed. This can be the result of an IO or protocol error, the other
+    /// side sending a close frame (reported as [`Error::ReceivedCloseFrame`]) or calling
+    /// [`Websocket::send_close`].
     pub const fn closed(&self) -> bool {
         self.closed
     }
@@ -197,6 +212,19 @@ impl<S: Read + Write + ReadHint> Websocket<S> {
     ///     Ok(())
     /// }
     /// ```
+    ///
+    /// Frames borrow the websocket's read buffer, so they cannot be held across the next read,
+    /// ```compile_fail
+    /// use std::io::{Read, Write};
+    /// use boomnet::stream::ReadHint;
+    /// use boomnet::ws::{Websocket, WebsocketFrame};
+    ///
+    /// fn process<S: Read + Write + ReadHint>(ws: &mut Websocket<S>) {
+    ///     let first = ws.read_batch().unwrap().receive_next();
+    ///     let _second = ws.read_batch(); // error: `*ws` is still borrowed by `first`
+    ///     drop(first);
+    /// }
+    /// ```
     #[inline]
     pub fn read_batch(&mut self) -> Result<Batch<'_, S>, Error> {
         self.ensure_not_closed()?;
@@ -209,8 +237,14 @@ impl<S: Read + Write + ReadHint> Websocket<S> {
         }
     }
 
+    /// Receive at most one frame. This is a shorthand for [`Websocket::read_batch`] followed by
+    /// [`Batch::receive_next`], so the network is only read when no complete frame is buffered.
+    /// Returns `None` when no frame is available yet. Prefer [`Websocket::read_batch`] when
+    /// consuming more than one frame.
+    ///
+    /// Returns [`Error::Closed`] if the websocket has already been closed.
     #[inline]
-    pub fn receive_next(&mut self) -> Option<Result<WebsocketFrame, Error>> {
+    pub fn receive_next(&mut self) -> Option<Result<WebsocketFrame<'_>, Error>> {
         match self.read_batch() {
             Ok(mut batch) => batch.receive_next(),
             Err(err) => Some(Err(err)),
@@ -218,27 +252,41 @@ impl<S: Read + Write + ReadHint> Websocket<S> {
     }
 }
 
+/// Sending frames.
+///
+/// Frames sent before the handshake has completed are buffered and dispatched once it completes.
+/// All methods return [`Error::Closed`] if the websocket has already been closed, and an IO error
+/// while sending closes the websocket.
 impl<S: Read + Write> Websocket<S> {
+    /// Send a text frame. The `fin` flag marks the final fragment of a message; `None` sends an
+    /// empty payload.
     #[inline]
     pub fn send_text(&mut self, fin: bool, body: Option<&[u8]>) -> Result<(), Error> {
         self.send(fin, protocol::op::TEXT_FRAME, body)
     }
 
+    /// Send a binary frame. The `fin` flag marks the final fragment of a message; `None` sends an
+    /// empty payload.
     #[inline]
     pub fn send_binary(&mut self, fin: bool, body: Option<&[u8]>) -> Result<(), Error> {
         self.send(fin, protocol::op::BINARY_FRAME, body)
     }
 
+    /// Send an unsolicited pong frame, e.g. as a heartbeat. There is no need to call this in response
+    /// to a server ping as those are answered automatically.
     #[inline]
     pub fn send_pong(&mut self, body: Option<&[u8]>) -> Result<(), Error> {
         self.send(true, protocol::op::PONG, body)
     }
 
+    /// Send a ping frame. The server reply is received as [`WebsocketFrame::Pong`].
     #[inline]
     pub fn send_ping(&mut self, body: Option<&[u8]>) -> Result<(), Error> {
         self.send(true, protocol::op::PING, body)
     }
 
+    /// Send a close frame without a status code and mark the websocket as closed. It does not wait
+    /// for the server to acknowledge the close; any further operation returns [`Error::Closed`].
     #[inline]
     pub fn send_close(&mut self) -> Result<(), Error> {
         self.send(true, protocol::op::CONNECTION_CLOSE, None)?;
@@ -246,10 +294,13 @@ impl<S: Read + Write> Websocket<S> {
         Ok(())
     }
 
+    /// # Safety
+    /// Same contract as [`State::next`].
     #[inline]
-    fn next(&mut self) -> Result<Option<WebsocketFrame>, Error> {
+    unsafe fn next<'a>(&mut self) -> Result<Option<WebsocketFrame<'a>>, Error> {
         self.ensure_not_closed()?;
-        match self.state.next(&mut self.stream) {
+        // SAFETY: contract forwarded to the caller
+        match unsafe { self.state.next(&mut self.stream) } {
             Ok(frame) => Ok(frame),
             Err(err) => {
                 self.closed = true;
@@ -341,33 +392,58 @@ impl State {
         }
     }
 
+    /// Decodes the next frame. Pings are answered immediately and skipped, so frames buffered
+    /// behind a ping are still delivered in the same batch.
+    ///
+    /// # Safety
+    /// The returned frame borrows the read buffer for a caller-chosen lifetime `'a` (see
+    /// [`Decoder::decode_next`]). It must not be used after the next [`State::read`] or after the
+    /// state is dropped or replaced.
     #[inline]
-    fn next<S: Read + Write>(&mut self, stream: &mut S) -> Result<Option<WebsocketFrame>, Error> {
-        match self {
-            State::Handshake(handshake, pool) => match handshake.perform_handshake(stream) {
-                Ok(()) => {
-                    handshake.drain_pending_message_buffer(stream, encoder::send)?;
-                    *self = State::connection(pool.clone());
-                    Ok(None)
+    unsafe fn next<'a, S: Read + Write>(&mut self, stream: &mut S) -> Result<Option<WebsocketFrame<'a>>, Error> {
+        loop {
+            let frame = match self {
+                State::Handshake(handshake, pool) => {
+                    return match handshake.perform_handshake(stream) {
+                        Ok(()) => {
+                            handshake.drain_pending_message_buffer(stream, encoder::send)?;
+                            *self = State::connection(pool.clone());
+                            Ok(None)
+                        }
+                        Err(err) if err.kind() == WouldBlock => Ok(None),
+                        Err(err) => Err(err)?,
+                    };
                 }
-                Err(err) if err.kind() == WouldBlock => Ok(None),
-                Err(err) => Err(err)?,
-            },
-            State::Connection(decoder) => match decoder.decode_next() {
-                Ok(Some(WebsocketFrame::Ping(payload))) => {
+                // SAFETY: contract forwarded to the caller
+                State::Connection(decoder) => unsafe { decoder.decode_next()? },
+            };
+            match frame {
+                Some(WebsocketFrame::Ping(payload)) => {
                     self.send(stream, true, protocol::op::PONG, Some(payload))?;
-                    Ok(None)
                 }
-                Ok(Some(WebsocketFrame::Close(payload))) => {
-                    let _ = self.send(stream, true, protocol::op::CONNECTION_CLOSE, Some(payload));
-                    let (status_code, body) = payload.split_at(std::mem::size_of::<u16>());
-                    let status_code = u16::from_be_bytes(status_code.try_into()?);
-                    let body = String::from_utf8_lossy(body).to_string();
-                    Err(ReceivedCloseFrame(status_code, body))
+                Some(WebsocketFrame::Close(payload)) => {
+                    // close payload is either empty or a 2 byte status code followed by an optional reason
+                    return Err(match *payload {
+                        [] => {
+                            let _ = self.send(stream, true, protocol::op::CONNECTION_CLOSE, None);
+                            ReceivedCloseFrame(protocol::status::NO_STATUS_RECEIVED, String::new())
+                        }
+                        [hi, lo, ref reason @ ..] => {
+                            let _ = self.send(stream, true, protocol::op::CONNECTION_CLOSE, Some(payload));
+                            ReceivedCloseFrame(
+                                u16::from_be_bytes([hi, lo]),
+                                String::from_utf8_lossy(reason).into_owned(),
+                            )
+                        }
+                        [_] => {
+                            let status = protocol::status::PROTOCOL_ERROR.to_be_bytes();
+                            let _ = self.send(stream, true, protocol::op::CONNECTION_CLOSE, Some(&status));
+                            Error::Protocol("close frame payload of 1 byte is not a valid status code".to_owned())
+                        }
+                    });
                 }
-                Ok(frame) => Ok(frame),
-                Err(err) => Err(err)?,
-            },
+                frame => return Ok(frame),
+            }
         }
     }
 
@@ -392,7 +468,7 @@ pub struct Batch<'a, S> {
 }
 
 impl<'a, S: Read + Write> IntoIterator for Batch<'a, S> {
-    type Item = Result<WebsocketFrame, Error>;
+    type Item = Result<WebsocketFrame<'a>, Error>;
     type IntoIter = BatchIter<'a, S>;
 
     fn into_iter(self) -> Self::IntoIter {
@@ -400,11 +476,16 @@ impl<'a, S: Read + Write> IntoIterator for Batch<'a, S> {
     }
 }
 
-impl<S: Read + Write> Batch<'_, S> {
+impl<'a, S: Read + Write> Batch<'a, S> {
     /// Try to decode next frame from the underlying `Batch`. If no more frames are available it
-    /// will return `None`.
-    pub fn receive_next(&mut self) -> Option<Result<WebsocketFrame, Error>> {
-        self.websocket.next().transpose()
+    /// will return `None`. Returned frames stay valid for the whole batch lifetime `'a`, so frames
+    /// from the same batch can be held at the same time.
+    pub fn receive_next(&mut self) -> Option<Result<WebsocketFrame<'a>, Error>> {
+        // SAFETY: the batch holds the exclusive `&'a mut Websocket` borrow and never reads from the
+        // stream. The read buffer can only be compacted, reallocated or recycled by another
+        // `read_batch` call or by dropping the websocket, and both require that borrow to have
+        // ended, i.e. no frame with lifetime `'a` can still be in use.
+        unsafe { self.websocket.next() }.transpose()
     }
 }
 
@@ -414,15 +495,19 @@ pub struct BatchIter<'a, S> {
     batch: Batch<'a, S>,
 }
 
-impl<S: Read + Write> Iterator for BatchIter<'_, S> {
-    type Item = Result<WebsocketFrame, Error>;
+impl<'a, S: Read + Write> Iterator for BatchIter<'a, S> {
+    type Item = Result<WebsocketFrame<'a>, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
         self.batch.receive_next()
     }
 }
 
+/// Conversion of a stream into a [`Websocket`].
 pub trait IntoWebsocket {
+    /// Wrap the stream in a websocket that upgrades the connection by performing the handshake
+    /// against `endpoint` (e.g. `/ws`). The handshake is non-blocking and progresses as the websocket
+    /// is polled with [`Websocket::read_batch`] or [`Websocket::receive_next`].
     fn into_websocket(self, endpoint: &str) -> Websocket<Self>
     where
         Self: Sized;
@@ -440,6 +525,7 @@ where
     }
 }
 
+/// Conversion of a stream into a TLS [`Websocket`].
 #[cfg(any(feature = "rustls", feature = "openssl"))]
 pub trait IntoTlsWebsocket: Sized {
     /// Wrap in TLS using [`TlsConnector::shared_default`], then in a websocket.
@@ -469,8 +555,12 @@ where
     }
 }
 
+/// Creation of a [`Websocket`] straight from a url, intended for debugging and examples.
 #[cfg(any(feature = "rustls", feature = "openssl"))]
 pub trait TryIntoTlsReadyWebsocket {
+    /// Parse a `ws://` or `wss://` url, resolve and connect to its first address (blocking), wrap the
+    /// connection in TLS for `wss` and return a websocket for the url path and query. Not intended
+    /// for production use as name resolution and connecting both block.
     fn try_into_tls_ready_websocket(self) -> io::Result<Websocket<TlsReadyStream<TcpStream>>>
     where
         Self: Sized;
@@ -518,7 +608,7 @@ where
 mod tests {
     use super::{Error, Websocket, WebsocketFrame};
     use crate::stream::ReadHint;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::cmp::min;
     use std::io::{self, Read, Write};
     use std::rc::Rc;
@@ -529,6 +619,7 @@ mod tests {
         cursor: usize,
         hint: Rc<Cell<bool>>,
         reads: Rc<Cell<usize>>,
+        written: Rc<RefCell<Vec<u8>>>,
     }
 
     impl ReadHint for HintStream {
@@ -549,6 +640,7 @@ mod tests {
 
     impl Write for HintStream {
         fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.written.borrow_mut().extend_from_slice(buffer);
             Ok(buffer.len())
         }
 
@@ -566,6 +658,7 @@ mod tests {
                 cursor: 0,
                 hint: hint.clone(),
                 reads: reads.clone(),
+                written: Rc::default(),
             },
             hint,
             reads,
@@ -606,5 +699,76 @@ mod tests {
 
         assert!(matches!(websocket.read_batch(), Err(Error::Closed)));
         assert_eq!(reads.get(), 0);
+    }
+
+    #[test]
+    fn ping_is_answered_and_does_not_end_batch() {
+        // ping("hi") followed by text("a") in a single network read
+        let (stream, _, reads) = stream(&[0x89, 0x02, b'h', b'i', 0x81, 0x01, b'a'], true);
+        let written = stream.written.clone();
+        let mut websocket = Websocket::new_with_handshake_complete(stream);
+
+        {
+            let mut batch = websocket.read_batch().unwrap();
+            let frame = batch.receive_next().unwrap().unwrap();
+            assert!(matches!(frame, WebsocketFrame::Text(true, b"a")));
+            assert!(batch.receive_next().is_none());
+        }
+
+        // pong with "hi" payload, masked with zero key
+        assert_eq!(written.borrow().as_slice(), &[0x8A, 0x82, 0, 0, 0, 0, b'h', b'i']);
+        assert_eq!(reads.get(), 1);
+    }
+
+    #[test]
+    fn frames_from_same_batch_can_be_held_together() {
+        let (stream, _, _) = stream(&[0x81, 0x01, b'a', 0x82, 0x02, b'b', b'c'], true);
+        let mut websocket = Websocket::new_with_handshake_complete(stream);
+
+        let frames = websocket
+            .read_batch()
+            .unwrap()
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(frames, [WebsocketFrame::Text(true, b"a"), WebsocketFrame::Binary(true, b"bc")]);
+    }
+
+    #[test]
+    fn close_frame_with_status_and_reason() {
+        let (stream, _, _) = stream(&[0x88, 0x04, 0x03, 0xE8, b'o', b'k'], true);
+        let written = stream.written.clone();
+        let mut websocket = Websocket::new_with_handshake_complete(stream);
+
+        let err = websocket.receive_next().unwrap().unwrap_err();
+        assert!(matches!(err, Error::ReceivedCloseFrame(1000, ref reason) if reason == "ok"), "{err:?}");
+        assert!(websocket.closed());
+        // close echoed back with the same payload
+        assert_eq!(written.borrow().as_slice(), &[0x88, 0x84, 0, 0, 0, 0, 0x03, 0xE8, b'o', b'k']);
+    }
+
+    #[test]
+    fn close_frame_without_payload_does_not_panic() {
+        let (stream, _, _) = stream(&[0x88, 0x00], true);
+        let written = stream.written.clone();
+        let mut websocket = Websocket::new_with_handshake_complete(stream);
+
+        let err = websocket.receive_next().unwrap().unwrap_err();
+        assert!(matches!(err, Error::ReceivedCloseFrame(1005, ref reason) if reason.is_empty()), "{err:?}");
+        assert!(websocket.closed());
+        assert_eq!(written.borrow().as_slice(), &[0x88, 0x80, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn close_frame_with_one_byte_payload_is_protocol_error() {
+        let (stream, _, _) = stream(&[0x88, 0x01, 0x03], true);
+        let written = stream.written.clone();
+        let mut websocket = Websocket::new_with_handshake_complete(stream);
+
+        let err = websocket.receive_next().unwrap().unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        assert!(websocket.closed());
+        // replied with 1002 (protocol error)
+        assert_eq!(written.borrow().as_slice(), &[0x88, 0x82, 0, 0, 0, 0, 0x03, 0xEA]);
     }
 }

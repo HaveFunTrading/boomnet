@@ -1,4 +1,3 @@
-use std::array::TryFromSliceError;
 use std::io;
 use thiserror::Error;
 use url::ParseError;
@@ -15,8 +14,6 @@ pub enum Error {
     IO(#[from] io::Error),
     #[error("url parse error: {0}")]
     InvalidUrl(#[from] ParseError),
-    #[error("slice error: {0}")]
-    SliceError(#[from] TryFromSliceError),
 }
 
 impl From<Error> for io::Error {

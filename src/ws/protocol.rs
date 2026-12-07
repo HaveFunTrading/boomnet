@@ -14,3 +14,10 @@ pub mod op {
     pub const PING: u8 = 0x9;
     pub const PONG: u8 = 0xA;
 }
+
+/// Close frame status codes (RFC 6455 section 7.4.1).
+pub mod status {
+    pub const PROTOCOL_ERROR: u16 = 1002;
+    /// Reserved code reported when a close frame carries no status code. Never sent on the wire.
+    pub const NO_STATUS_RECEIVED: u16 = 1005;
+}

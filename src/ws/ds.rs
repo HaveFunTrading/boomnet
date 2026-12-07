@@ -1,3 +1,28 @@
+//! Websocket backed by a user supplied [`DataSource`] instead of a network stream.
+//!
+//! Useful for tests, simulations or replaying captured traffic through the same frame handling
+//! code that consumes a live connection. The data source produces already decoded frames, so there
+//! is no handshake, framing or network IO involved. A websocket created this way can only receive
+//! frames.
+//!
+//! ## Examples
+//!
+//! ```
+//! use boomnet::ws::ds::DataSource;
+//! use boomnet::ws::{Error, Websocket, WebsocketFrame};
+//!
+//! struct Fixed;
+//!
+//! impl DataSource for Fixed {
+//!     fn next(&self) -> Result<Option<WebsocketFrame<'_>>, Error> {
+//!         Ok(Some(WebsocketFrame::Text(true, b"hello")))
+//!     }
+//! }
+//!
+//! let mut ws = Websocket::from_data_source(Fixed).unwrap();
+//! assert_eq!(ws.receive_next().unwrap(), Some(WebsocketFrame::Text(true, b"hello")));
+//! ```
+
 use crate::ws::{Error, State, Websocket, WebsocketFrame};
 use std::io;
 

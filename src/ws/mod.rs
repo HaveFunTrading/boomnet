@@ -258,18 +258,45 @@ impl<S: Read + Write + ReadHint> Websocket<S> {
 /// All methods return [`Error::Closed`] if the websocket has already been closed, and an IO error
 /// while sending closes the websocket.
 impl<S: Read + Write> Websocket<S> {
-    /// Send a text frame. The `fin` flag marks the final fragment of a message; `None` sends an
-    /// empty payload.
+    /// Send a text frame. Set `fin` to `false` to start a fragmented message and send the remaining
+    /// fragments with [`Websocket::send_continuation`]. `None` sends an empty payload.
     #[inline]
     pub fn send_text(&mut self, fin: bool, body: Option<&[u8]>) -> Result<(), Error> {
         self.send(fin, protocol::op::TEXT_FRAME, body)
     }
 
-    /// Send a binary frame. The `fin` flag marks the final fragment of a message; `None` sends an
-    /// empty payload.
+    /// Send a binary frame. Set `fin` to `false` to start a fragmented message and send the remaining
+    /// fragments with [`Websocket::send_continuation`]. `None` sends an empty payload.
     #[inline]
     pub fn send_binary(&mut self, fin: bool, body: Option<&[u8]>) -> Result<(), Error> {
         self.send(fin, protocol::op::BINARY_FRAME, body)
+    }
+
+    /// Send the next fragment of a message started with [`Websocket::send_text`] or
+    /// [`Websocket::send_binary`] with `fin` set to `false`. Set `fin` to `true` on the last
+    /// fragment. `None` sends an empty payload.
+    ///
+    /// The fragment sequence is not validated: sending a continuation frame without a started
+    /// message, or starting a new text or binary message before the current one is finished,
+    /// violates the protocol and the server will likely close the connection. Ping and pong frames
+    /// can be sent between fragments.
+    ///
+    /// ## Examples
+    ///
+    /// Send `"hello world"` as a text message in three fragments,
+    /// ```no_run
+    /// use std::io::{Read, Write};
+    /// use boomnet::ws::{Error, Websocket};
+    ///
+    /// fn send_fragmented<S: Read + Write>(ws: &mut Websocket<S>) -> Result<(), Error> {
+    ///     ws.send_text(false, Some(b"hello"))?;
+    ///     ws.send_continuation(false, Some(b" "))?;
+    ///     ws.send_continuation(true, Some(b"world"))
+    /// }
+    /// ```
+    #[inline]
+    pub fn send_continuation(&mut self, fin: bool, body: Option<&[u8]>) -> Result<(), Error> {
+        self.send(fin, protocol::op::CONTINUATION_FRAME, body)
     }
 
     /// Send an unsolicited pong frame, e.g. as a heartbeat. There is no need to call this in response
@@ -770,5 +797,24 @@ mod tests {
         assert!(websocket.closed());
         // replied with 1002 (protocol error)
         assert_eq!(written.borrow().as_slice(), &[0x88, 0x82, 0, 0, 0, 0, 0x03, 0xEA]);
+    }
+
+    #[test]
+    fn send_fragmented_message_with_continuation() {
+        let (stream, _, _) = stream(&[], true);
+        let written = stream.written.clone();
+        let mut websocket = Websocket::new_with_handshake_complete(stream);
+
+        websocket.send_text(false, Some(b"he")).unwrap();
+        websocket.send_continuation(false, None).unwrap();
+        websocket.send_continuation(true, Some(b"llo")).unwrap();
+
+        #[rustfmt::skip]
+        let expected = [
+            0x01, 0x82, 0, 0, 0, 0, b'h', b'e',           // TEXT, FIN = 0
+            0x00, 0x80, 0, 0, 0, 0,                       // CONTINUATION, FIN = 0, empty
+            0x80, 0x83, 0, 0, 0, 0, b'l', b'l', b'o',     // CONTINUATION, FIN = 1
+        ];
+        assert_eq!(written.borrow().as_slice(), &expected);
     }
 }
